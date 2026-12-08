@@ -28,6 +28,17 @@ pub struct SignatureInfo {
     pub key_fingerprint: String,
 }
 
+/// Whether the installer image starts with UEFI Secure Boot turned on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecureBootSupport {
+    /// Boots through a signed shim that firmware trusts.
+    Works,
+    /// Not signed for the usual firmware keys: Secure Boot has to be off.
+    NeedsOff,
+    /// Not verified; it may need Secure Boot off.
+    Unknown,
+}
+
 /// One downloadable image of one distribution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DistroRelease {
@@ -45,6 +56,7 @@ pub struct DistroRelease {
     /// Official checksum list for distributions that publish no signature (HTTPS is then
     /// the only trust anchor). Ignored when `signature` is set.
     pub unsigned_checksums_url: Option<String>,
+    pub secure_boot: SecureBootSupport,
     pub signature: Option<SignatureInfo>,
     pub size_bytes: Option<u64>,
     pub homepage: String,

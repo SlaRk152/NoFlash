@@ -8,4 +8,5 @@ pub mod done;
 pub mod progress;
 pub mod review;
 pub mod source;
+pub mod guides;
 pub mod tips;

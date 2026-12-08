@@ -2,7 +2,9 @@
 
 use iced::widget::{button, checkbox, column, row, text, Space};
 use iced::{Element, Fill};
+use noflash_core::boot::SecureBootState;
 use noflash_core::disk::{InstallPlan, PartitionStyle};
+use noflash_core::distro::SecureBootSupport;
 use noflash_core::ExecutionMode;
 
 use crate::ui::util::format_bytes;
@@ -116,6 +118,16 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
         super::tips::review_tips(app),
     ]
     .spacing(16);
+
+    if let (Some(SecureBootState::On), Some((name, SecureBootSupport::NeedsOff | SecureBootSupport::Unknown))) =
+        (app.secure_boot, &app.chosen_secure_boot)
+    {
+        page = page.push(widgets::notice::<Message>(
+            "Secure Boot is on",
+            format!("{name} may not start with Secure Boot on. Turn it off in the firmware settings first (see Guides), or the installer may be refused."),
+            theme::warn(),
+        ));
+    }
 
     if dry {
         page = page.push(widgets::notice::<Message>(

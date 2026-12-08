@@ -61,7 +61,7 @@
 
 use std::time::Duration;
 
-use noflash_core::distro::{Arch, Checksum, DistroCatalog, DistroRelease, SignatureInfo};
+use noflash_core::distro::{Arch, Checksum, DistroCatalog, DistroRelease, SecureBootSupport, SignatureInfo};
 use noflash_core::Result;
 
 use crate::http::{fetch_small, https_agent};
@@ -167,6 +167,7 @@ fn ubuntu_release(version: &str, size: Option<u64>) -> DistroRelease {
         iso_file_name: file,
         checksum: None,
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::Works,
         signature: sig(&format!("{dir}/SHA256SUMS"), &format!("{dir}/SHA256SUMS.gpg"), UBUNTU_FP),
         size_bytes: size,
         homepage: "https://ubuntu.com/desktop".into(),
@@ -212,6 +213,7 @@ fn fedora_workstation() -> DistroRelease {
         iso_file_name: "Fedora-Workstation-Live-45-1.4.x86_64.iso".into(),
         checksum: None,
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::Works,
         signature: sig(&checksum_url, &checksum_url, "4F50A6114CD5C6976A7F1179655A4B02F577861E"),
         size_bytes: Some(2_925_092_864),
         homepage: "https://fedoraproject.org/workstation/".into(),
@@ -233,6 +235,7 @@ fn linux_mint_cinnamon() -> DistroRelease {
         iso_file_name: "linuxmint-22.3-cinnamon-64bit.iso".into(),
         checksum: None,
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::Works,
         signature: sig(
             &format!("{dir}/sha256sum.txt"),
             &format!("{dir}/sha256sum.txt.gpg"),
@@ -260,6 +263,7 @@ fn debian_live_release(version: &str) -> DistroRelease {
         iso_file_name: file,
         checksum: None,
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::Works,
         signature: sig(&format!("{dir}/SHA256SUMS"), &format!("{dir}/SHA256SUMS.sign"), DEBIAN_FP),
         size_bytes: None,
         homepage: "https://www.debian.org".into(),
@@ -290,6 +294,7 @@ fn debian_netinst_release(version: &str) -> DistroRelease {
         iso_file_name: file,
         checksum: None,
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::Works,
         signature: sig(&format!("{dir}/SHA256SUMS"), &format!("{dir}/SHA256SUMS.sign"), DEBIAN_FP),
         size_bytes: None,
         homepage: "https://www.debian.org".into(),
@@ -322,6 +327,7 @@ fn arch_linux() -> DistroRelease {
         iso_file_name: "archlinux-x86_64.iso".into(),
         checksum: None,
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::NeedsOff,
         signature: sig(
             "https://archlinux.org/iso/latest/sha256sums.txt",
             "https://archlinux.org/iso/latest/archlinux-x86_64.iso.sig",
@@ -358,6 +364,7 @@ fn omarchy_release(version: &str, size: Option<u64>, checksum: Option<Checksum>)
         iso_file_name: file,
         checksum,
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::NeedsOff,
         size_bytes: size,
         homepage: "https://omarchy.org".into(),
         summary: "Opinionated Arch + Hyprland setup for keyboard-driven developers.".into(),
@@ -416,6 +423,7 @@ fn nixos_release(flavor: &str, version: &str) -> Option<DistroRelease> {
         arch: Arch::X86_64,
         iso_url: format!("{dir}/{file}"),
         unsigned_checksums_url: Some(format!("{dir}/{file}.sha256")),
+        secure_boot: SecureBootSupport::NeedsOff,
         iso_file_name: file,
         checksum: None,
         signature: None,
@@ -484,6 +492,7 @@ fn cachyos_release(date: &str) -> DistroRelease {
         iso_file_name: file,
         checksum: None,
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::NeedsOff,
         size_bytes: None,
         homepage: "https://cachyos.org".into(),
         summary: "Fast Arch-based desktop with an optimised kernel; great for gaming.".into(),
@@ -534,6 +543,7 @@ fn endeavouros_release(name_stem: &str) -> DistroRelease {
         iso_file_name: file,
         checksum: None,
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::NeedsOff,
         size_bytes: None,
         homepage: "https://endeavouros.com".into(),
         summary: "Friendly Arch-based system with a simple installer and many desktops.".into(),
@@ -588,6 +598,7 @@ fn manjaro_kde() -> DistroRelease {
         iso_file_name: file.into(),
         checksum: None,
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::NeedsOff,
         signature: sig(
             &format!("{dir}/{file}.sha512"),
             &format!("{dir}/{file}.sig"),
@@ -611,6 +622,7 @@ fn pop_release(build: &str) -> DistroRelease {
         arch: Arch::X86_64,
         iso_url: format!("{dir}/{file}"),
         unsigned_checksums_url: Some(format!("{dir}/SHA256SUMS")),
+        secure_boot: SecureBootSupport::NeedsOff,
         iso_file_name: file,
         checksum: None,
         signature: None,
@@ -655,6 +667,7 @@ fn bazzite_kde() -> DistroRelease {
         iso_file_name: file.into(),
         checksum: None,
         unsigned_checksums_url: Some(format!("{dir}/{file}-CHECKSUM")),
+        secure_boot: SecureBootSupport::Works,
         signature: None,
         size_bytes: Some(7_907_770_368),
         homepage: "https://bazzite.gg".into(),
@@ -681,6 +694,7 @@ fn nobara_release(file: &str, size: Option<u64>) -> Option<DistroRelease> {
         iso_file_name: file.into(),
         checksum: None,
         unsigned_checksums_url: Some(format!("{dir}/{file}.sha256sum")),
+        secure_boot: SecureBootSupport::NeedsOff,
         signature: None,
         size_bytes: size,
         homepage: "https://nobaraproject.org".into(),
@@ -727,6 +741,7 @@ fn garuda_release(date: &str) -> Option<DistroRelease> {
         arch: Arch::X86_64,
         iso_url: format!("{dir}/{file}"),
         unsigned_checksums_url: Some(format!("{dir}/{file}.sha256")),
+        secure_boot: SecureBootSupport::NeedsOff,
         iso_file_name: file,
         checksum: None,
         signature: None,
@@ -772,6 +787,7 @@ fn opensuse_tumbleweed() -> DistroRelease {
         iso_file_name: file.into(),
         checksum: None,
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::Works,
         signature: sig(
             &format!("{dir}/{file}.sha256"),
             &format!("{dir}/{file}.sha256.asc"),
@@ -799,6 +815,7 @@ fn zorin_core() -> DistroRelease {
         iso_file_name: file.into(),
         checksum: Some(Checksum::Sha256("44649b97bd307fc4c8529205d098ebbf98575a1e1ba2ee7d7005b697af1721d5".into())),
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::Works,
         signature: None,
         size_bytes: Some(3_909_091_328),
         homepage: "https://zorin.com/os/".into(),
@@ -820,6 +837,7 @@ fn kubuntu_release(version: &str, size: Option<u64>) -> DistroRelease {
         iso_file_name: file,
         checksum: None,
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::Works,
         signature: sig(&format!("{dir}/SHA256SUMS"), &format!("{dir}/SHA256SUMS.gpg"), UBUNTU_FP),
         size_bytes: size,
         homepage: "https://kubuntu.org".into(),
@@ -878,6 +896,7 @@ fn elementary_os() -> DistroRelease {
         iso_file_name: file.into(),
         checksum: Some(Checksum::Sha256("bda93040d08c05911fb159f8150bf8f4ef2db6567ef6e2acd197cb6f395d3446".into())),
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::Works,
         signature: None,
         size_bytes: Some(3_335_405_568),
         homepage: "https://elementary.io".into(),
@@ -899,6 +918,7 @@ fn kali_release(version: &str) -> DistroRelease {
         iso_file_name: file,
         checksum: None,
         unsigned_checksums_url: None,
+        secure_boot: SecureBootSupport::Unknown,
         signature: sig(
             &format!("{dir}/SHA256SUMS"),
             &format!("{dir}/SHA256SUMS.gpg"),

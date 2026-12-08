@@ -2,7 +2,7 @@
 
 use iced::widget::{button, column, container, row, text, Space};
 use iced::{Center, Element, Fill};
-use noflash_core::distro::DistroRelease;
+use noflash_core::distro::{DistroRelease, SecureBootSupport};
 
 use crate::ui::util::format_bytes;
 use crate::ui::{theme, widgets, App, Loadable, Message};
@@ -119,6 +119,11 @@ fn release_row<'a>(app: &App, index: usize, r: &'a DistroRelease) -> Element<'a,
             ]
             .spacing(2)
             .width(Fill),
+            match r.secure_boot {
+                SecureBootSupport::Works => widgets::badge("Secure Boot ok", theme::good()),
+                SecureBootSupport::NeedsOff => widgets::badge("Secure Boot off", theme::warn()),
+                SecureBootSupport::Unknown => widgets::badge("Secure Boot: maybe off", theme::muted()),
+            },
             text(size).size(13).color(theme::muted()),
             Space::new().width(6),
             button(text("Download").size(14))

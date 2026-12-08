@@ -209,6 +209,7 @@ mod tests {
             iso_file_name: file.into(),
             checksum,
             unsigned_checksums_url: None,
+            secure_boot: noflash_core::distro::SecureBootSupport::Unknown,
             signature: info,
             size_bytes: None,
             homepage: "https://example.org".into(),

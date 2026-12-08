@@ -14,9 +14,9 @@ use std::path::PathBuf;
 
 use iced::widget::{button, column, container, row, scrollable, text, Space};
 use iced::{Center, Element, Fill, Task, Theme};
-use noflash_core::boot::{BootEntry, MissingEntry};
+use noflash_core::boot::{BootEntry, MissingEntry, SecureBootState};
 use noflash_core::disk::{InstallPlan, PreparedPartition};
-use noflash_core::distro::DistroRelease;
+use noflash_core::distro::{DistroRelease, SecureBootSupport};
 use noflash_core::iso::IsoImage;
 use noflash_core::progress::{CancelToken, ProgressEvent};
 use noflash_core::ExecutionMode;
@@ -54,12 +54,13 @@ pub(crate) enum Screen {
     Progress,
     Done,
     Cleanup,
+    Guides,
 }
 
 impl Screen {
     fn step(self) -> usize {
         match self {
-            Screen::Source | Screen::Cleanup => 0,
+            Screen::Source | Screen::Cleanup | Screen::Guides => 0,
             Screen::Check => 1,
             Screen::Review => 2,
             Screen::Progress => 3,
@@ -129,6 +130,11 @@ pub(crate) struct App {
     catalog_open: bool,
     open_groups: HashSet<usize>,
     open_tips: HashSet<&'static str>,
+    /// Secure Boot state of this PC, once read.
+    secure_boot: Option<SecureBootState>,
+    /// What the catalog says about the downloaded distribution (None for an own ISO).
+    chosen_secure_boot: Option<(String, SecureBootSupport)>,
+    guides_return: Screen,
 
     // Check
     iso: Option<IsoImage>,
@@ -194,6 +200,8 @@ pub(crate) enum Message {
     Elevate { real: bool },
     ToggleSwitchReal(bool),
     Elevated(Result<crate::elevate::Outcome, AppError>),
+    OpenGuides,
+    SecureBootRead(Result<SecureBootState, AppError>),
 }
 
 impl App {
@@ -210,7 +218,10 @@ impl App {
             source_error: None,
             catalog_open: false,
             open_groups: HashSet::from([0]),
-            open_tips: HashSet::new(),
+            open_tips: HashSet::from([screens::guides::FIRST_OPEN]),
+            secure_boot: None,
+            chosen_secure_boot: None,
+            guides_return: Screen::Source,
             iso: None,
             checks: None,
             plan: Loadable::Loading,
@@ -227,13 +238,18 @@ impl App {
             switch_real_open: false,
             elevate_note: None,
         };
-        let task = Task::batch([app.load_catalog(), app.check_boot_menu()]);
+        let task = Task::batch([app.load_catalog(), app.check_boot_menu(), app.read_secure_boot()]);
         (app, task)
     }
 
     fn check_boot_menu(&self) -> Task<Message> {
         let s = self.services.clone();
         Task::perform(blocking(move || s.boot_guard.missing_entries()), Message::BootMenuChecked)
+    }
+
+    fn read_secure_boot(&self) -> Task<Message> {
+        let s = self.services.clone();
+        Task::perform(blocking(move || s.boot.secure_boot()), Message::SecureBootRead)
     }
 
     fn load_catalog(&self) -> Task<Message> {
@@ -304,6 +320,7 @@ impl App {
                     return Task::none();
                 }
                 self.source_error = None;
+                self.chosen_secure_boot = None;
                 self.inspecting = true;
                 let s = self.services.clone();
                 return Task::perform(blocking(move || s.iso.inspect(path.as_ref())), Message::Inspected);
@@ -319,6 +336,7 @@ impl App {
                 if let Loadable::Ready(list) = &self.catalog {
                     if let Some(release) = list.get(index).cloned() {
                         self.source_error = None;
+                        self.chosen_secure_boot = Some((release.name.clone(), release.secure_boot));
                         let title = format!("Downloading {} {}", release.name, release.version);
                         let task = self.start_job(Job::Download(release), title);
                         if let Some(r) = &mut self.running {
@@ -482,6 +500,14 @@ impl App {
                 }
                 Err(e) => self.elevate_note = Some(e.message),
             },
+            Message::OpenGuides => {
+                self.guides_return = if self.screen == Screen::Guides { self.guides_return } else { self.screen };
+                self.screen = Screen::Guides;
+                return self.read_secure_boot();
+            }
+            Message::SecureBootRead(result) => {
+                self.secure_boot = Some(result.unwrap_or(SecureBootState::Unknown));
+            }
             Message::SetTheme(kind) => {
                 self.theme_kind = kind;
                 theme::set(kind);
@@ -489,6 +515,7 @@ impl App {
             }
             Message::StartOver => {
                 self.iso = None;
+                self.chosen_secure_boot = None;
                 self.checks = None;
                 self.done = None;
                 self.confirmed = false;
@@ -545,6 +572,9 @@ impl App {
             );
         }
         header = header.push(switcher);
+        if self.screen != Screen::Progress && self.screen != Screen::Guides {
+            header = header.push(button(text("Guides").size(14)).padding([6, 12]).style(theme::ghost).on_press(Message::OpenGuides));
+        }
         if self.screen != Screen::Progress && self.screen != Screen::Cleanup {
             header = header.push(button(text("Clean up").size(14)).padding([6, 12]).style(theme::ghost).on_press(Message::OpenCleanup));
         }
@@ -556,6 +586,7 @@ impl App {
             Screen::Progress => screens::progress::view(self),
             Screen::Done => screens::done::view(self),
             Screen::Cleanup => screens::cleanup::view(self),
+            Screen::Guides => screens::guides::view(self),
         };
 
         let page = column![
