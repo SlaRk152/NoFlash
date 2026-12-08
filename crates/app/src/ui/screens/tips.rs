@@ -37,7 +37,7 @@ pub fn before_you_start(app: &App) -> Element<'_, Message> {
         "Before you start",
         &[
             "Windows must run in UEFI mode on a GPT disk. NoFlash checks this on the next screen.",
-            "Turn off BitLocker (or suspend it) on C: first; resizing an encrypted drive is not safe.",
+            "If BitLocker is on for C:, NoFlash suspends it for one restart so Windows does not ask for the recovery key. It turns back on automatically. Keep your recovery key at hand anyway.",
             "Keep at least 10 GiB free on C:. Plug in a charger if this is a laptop.",
             "Arch-based systems (Arch, Omarchy, CachyOS, ...) may need Secure Boot turned off in the firmware settings.",
         ],

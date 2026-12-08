@@ -50,6 +50,10 @@ pub fn run_install(
         services.iso.extract(&plan.iso, &partition.mount_path, partition.mode, progress, cancel)?;
         cancel.check()?;
         progress.report(ProgressEvent::new(Stage::ConfiguringBoot));
+        if plan.suspend_bitlocker {
+            services.disk.suspend_bitlocker_once(plan.mode)?;
+            cancel.check()?;
+        }
         services.boot.boot_once(&partition, "NoFlash installer", plan.mode)
     };
 

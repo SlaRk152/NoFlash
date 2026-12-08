@@ -109,10 +109,6 @@ pub(crate) fn build_plan(sys: &SystemVolume, iso: &IsoImage, mode: ExecutionMode
     if sys.style != PartitionStyle::Gpt {
         return Err(Error::Unsupported("only GPT disks are supported".into()));
     }
-    if sys.info.bitlocker_on {
-        // Suspending BitLocker for one restart is planned but not implemented yet.
-        return Err(Error::BitLockerEnabled);
-    }
     if !iso.uefi_bootable {
         return Err(Error::InvalidIso("the image cannot boot in UEFI mode".into()));
     }
@@ -127,6 +123,8 @@ pub(crate) fn build_plan(sys: &SystemVolume, iso: &IsoImage, mode: ExecutionMode
         partition_style: sys.style.clone(),
         new_partition_bytes: size,
         label: partition_label(iso),
+        // Resizing works with protection on; only the boot change needs it suspended.
+        suspend_bitlocker: sys.info.bitlocker_on,
         mode,
     })
 }
@@ -195,6 +193,16 @@ impl DiskManager for WindowsDiskManager {
             return Err(Error::NotElevated);
         }
         real::prepare(&sys, plan, progress, cancel)
+    }
+
+    fn suspend_bitlocker_once(&self, mode: ExecutionMode) -> Result<()> {
+        if mode == ExecutionMode::DryRun {
+            return Ok(());
+        }
+        if !is_elevated() {
+            return Err(Error::NotElevated);
+        }
+        real::suspend_bitlocker_once()
     }
 
     fn remove(&self, partition: &PreparedPartition, mode: ExecutionMode) -> Result<()> {
@@ -267,6 +275,19 @@ mod real {
             let _ = grow_back(disk, part);
         }
         created
+    }
+
+    /// Suspends protection on the system drive for one restart and checks that it is off.
+    pub fn suspend_bitlocker_once() -> Result<()> {
+        let out = ps::run(
+            "$d = $env:SystemDrive\n\
+             Suspend-BitLocker -MountPoint $d -RebootCount 1 | Out-Null\n\
+             \"status=$((Get-BitLockerVolume -MountPoint $d).ProtectionStatus)\"",
+        )?;
+        match Kv(ps::parse_kv(&out)).str("status") {
+            Some("Off") | Some("0") => Ok(()),
+            other => Err(Error::Disk(format!("BitLocker is still on after suspending it (status: {other:?})"))),
+        }
     }
 
     fn grow_back(disk: u32, part: u32) -> Result<()> {
@@ -353,7 +374,8 @@ mod tests {
         let mbr = parse_system_volume(&kv("MBR", "2")).unwrap();
         assert!(matches!(build_plan(&mbr, &iso(), ExecutionMode::DryRun), Err(Error::Unsupported(_))));
         let bl = parse_system_volume(&kv("GPT", "1")).unwrap();
-        assert!(matches!(build_plan(&bl, &iso(), ExecutionMode::DryRun), Err(Error::BitLockerEnabled)));
+        assert!(build_plan(&bl, &iso(), ExecutionMode::DryRun).unwrap().suspend_bitlocker);
+        assert!(!p.suspend_bitlocker);
         let mut big = iso();
         big.largest_file_bytes = 5 * GIB;
         assert!(build_plan(&gpt, &big, ExecutionMode::DryRun).is_err());

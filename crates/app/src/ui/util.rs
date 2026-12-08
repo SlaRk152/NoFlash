@@ -45,7 +45,7 @@ pub fn describe_error(err: &Error) -> String {
         ),
         Error::NotElevated => "NoFlash needs administrator rights for this step. Restart it with \"Run as administrator\".".into(),
         Error::NotUefi => "This computer is not started in UEFI mode, so a one-time boot entry cannot be created.".into(),
-        Error::BitLockerEnabled => "BitLocker is turned on for the system drive. Suspend or turn it off in Windows first.".into(),
+        Error::BitLockerEnabled => "BitLocker is turned on for the system drive and could not be suspended. Suspend it in Windows first.".into(),
         Error::Unsupported(e) => format!("This is not supported: {e}."),
         Error::Disk(e) => format!("A disk operation failed: {e}."),
         Error::Boot(e) => format!("Setting up the boot entry failed: {e}."),

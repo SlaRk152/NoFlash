@@ -37,6 +37,9 @@ pub struct InstallPlan {
     pub new_partition_bytes: u64,
     /// Label of the new partition, such as "NOFLASH".
     pub label: String,
+    /// BitLocker is on for the source volume: protection is suspended for one
+    /// restart right before the boot step, so Windows does not ask for the recovery key.
+    pub suspend_bitlocker: bool,
     pub mode: ExecutionMode,
 }
 
@@ -77,6 +80,11 @@ pub trait DiskManager: Send + Sync {
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<PreparedPartition>;
+
+    /// Suspends BitLocker on the system volume for exactly one restart, so the
+    /// boot configuration change does not trigger the recovery-key prompt.
+    /// Protection resumes by itself after that restart. Does nothing in `DryRun`.
+    fn suspend_bitlocker_once(&self, mode: ExecutionMode) -> Result<()>;
 
     /// Undo: deletes the NoFlash partition and gives the space back to the source volume.
     fn remove(&self, partition: &PreparedPartition, mode: ExecutionMode) -> Result<()>;

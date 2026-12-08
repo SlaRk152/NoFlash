@@ -18,7 +18,7 @@ impl Log {
     }
 }
 
-struct FakeDisk<'a>(&'a Log);
+struct FakeDisk<'a>(&'a Log, bool);
 struct FakeIso<'a>(&'a Log, bool);
 struct FakeBoot<'a>(&'a Log);
 
@@ -46,6 +46,10 @@ impl DiskManager for FakeDisk<'_> {
     fn prepare(&self, _: &InstallPlan, _: &dyn ProgressSink, _: &CancelToken) -> Result<PreparedPartition> {
         self.0.push("prepare");
         Ok(partition())
+    }
+    fn suspend_bitlocker_once(&self, _: ExecutionMode) -> Result<()> {
+        self.0.push("suspend");
+        if self.1 { Err(Error::Disk("suspend failed".into())) } else { Ok(()) }
     }
     fn remove(&self, _: &PreparedPartition, _: ExecutionMode) -> Result<()> {
         self.0.push("remove");
@@ -120,6 +124,7 @@ fn plan() -> InstallPlan {
         partition_style: PartitionStyle::Gpt,
         new_partition_bytes: 10,
         label: "NOFLASH".into(),
+        suspend_bitlocker: false,
         mode: ExecutionMode::DryRun,
     }
 }
@@ -127,7 +132,7 @@ fn plan() -> InstallPlan {
 #[test]
 fn runs_steps_in_order() {
     let log = Log::default();
-    let (d, i, b) = (FakeDisk(&log), FakeIso(&log, false), FakeBoot(&log));
+    let (d, i, b) = (FakeDisk(&log, false), FakeIso(&log, false), FakeBoot(&log));
     let services = Services { disk: &d, iso: &i, boot: &b, boot_guard: &b };
     run_install(&services, &plan(), &NoProgress, &CancelToken::new()).unwrap();
     assert_eq!(*log.0.lock().unwrap(), ["snapshot", "prepare", "extract", "boot_once"]);
@@ -136,8 +141,30 @@ fn runs_steps_in_order() {
 #[test]
 fn removes_partition_when_extract_fails() {
     let log = Log::default();
-    let (d, i, b) = (FakeDisk(&log), FakeIso(&log, true), FakeBoot(&log));
+    let (d, i, b) = (FakeDisk(&log, false), FakeIso(&log, true), FakeBoot(&log));
     let services = Services { disk: &d, iso: &i, boot: &b, boot_guard: &b };
     assert!(run_install(&services, &plan(), &NoProgress, &CancelToken::new()).is_err());
     assert_eq!(*log.0.lock().unwrap(), ["snapshot", "prepare", "extract", "remove"]);
+}
+
+#[test]
+fn suspends_bitlocker_after_extract_before_boot() {
+    let log = Log::default();
+    let (d, i, b) = (FakeDisk(&log, false), FakeIso(&log, false), FakeBoot(&log));
+    let services = Services { disk: &d, iso: &i, boot: &b, boot_guard: &b };
+    let mut p = plan();
+    p.suspend_bitlocker = true;
+    run_install(&services, &p, &NoProgress, &CancelToken::new()).unwrap();
+    assert_eq!(*log.0.lock().unwrap(), ["snapshot", "prepare", "extract", "suspend", "boot_once"]);
+}
+
+#[test]
+fn removes_partition_when_suspend_fails() {
+    let log = Log::default();
+    let (d, i, b) = (FakeDisk(&log, true), FakeIso(&log, false), FakeBoot(&log));
+    let services = Services { disk: &d, iso: &i, boot: &b, boot_guard: &b };
+    let mut p = plan();
+    p.suspend_bitlocker = true;
+    assert!(run_install(&services, &p, &NoProgress, &CancelToken::new()).is_err());
+    assert_eq!(*log.0.lock().unwrap(), ["snapshot", "prepare", "extract", "suspend", "remove"]);
 }

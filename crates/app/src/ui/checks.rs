@@ -95,8 +95,8 @@ pub fn run(s: &Services, iso: &IsoImage) -> Vec<CheckItem> {
             items.push(if v.bitlocker_on {
                 CheckItem::new(
                     "BitLocker",
-                    Status::Fail,
-                    "BitLocker is on for the system drive. Suspend or turn it off in Windows first, then run the check again.",
+                    Status::Warn,
+                    "BitLocker is on. NoFlash will suspend it for one restart so Windows does not ask for the recovery key. It turns back on automatically.",
                 )
             } else {
                 CheckItem::new("BitLocker", Status::Pass, "The system drive is not encrypted with BitLocker.")

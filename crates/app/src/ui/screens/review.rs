@@ -82,6 +82,10 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
         format!("Copy the contents of {iso_name} onto that partition."),
         "Add a one-time UEFI boot entry and tell the firmware to use it for the next restart only.".to_string(),
     ];
+    let mut changes = Vec::from(changes);
+    if plan.suspend_bitlocker {
+        changes.insert(changes.len() - 1, "Suspend BitLocker on the system drive for one restart. It turns back on automatically.".to_string());
+    }
     let mut change_list = column![text("Exactly what will change").size(16).font(theme::semibold())].spacing(6);
     for (i, c) in changes.into_iter().enumerate() {
         change_list = change_list.push(text(format!("{}.  {c}", i + 1)).size(14));
