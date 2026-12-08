@@ -8,3 +8,17 @@ publish.workspace = true
 
 [dependencies]
 noflash-core.workspace = true
+sha2 = "0.11"
+hex = "0.4"
+# Pure-Rust OpenPGP. Default features off: the default `bzip2` feature needs a C compiler.
+pgp = { version = "0.22", default-features = false }
+
+# Windows: HTTPS through the system's WinHTTP (SChannel). Version 0.52 links through the
+# prebuilt import libraries of `windows-targets`, so it builds with the GNU toolchain
+# without dlltool/as; newer windows-sys versions (raw-dylib) do not.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }
+
+# Other systems: ureq with the platform TLS library.
+[target.'cfg(not(windows))'.dependencies]
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }

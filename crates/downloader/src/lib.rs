@@ -2,7 +2,10 @@
 //! Owner: downloader agent. Touch only files under `crates/downloader/`.
 
 pub mod catalog;
+mod checksums;
 pub mod http;
+mod transport;
+mod openpgp;
 pub mod verify;
 
 pub use catalog::BuiltinCatalog;

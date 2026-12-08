@@ -25,7 +25,7 @@ pub struct AppServices {
 impl AppServices {
     pub fn new() -> Self {
         Self {
-            catalog: Arc::new(noflash_downloader::BuiltinCatalog),
+            catalog: Arc::new(noflash_downloader::BuiltinCatalog::online()),
             downloader: Arc::new(noflash_downloader::HttpDownloader),
             verifier: Arc::new(noflash_downloader::ChecksumVerifier),
             disk: Arc::new(noflash_disk::WindowsDiskManager),
