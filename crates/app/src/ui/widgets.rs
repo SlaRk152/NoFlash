@@ -82,3 +82,30 @@ pub fn partition_bar<'a, M: 'a>(title: &'a str, segments: &[Segment]) -> Element
     }
     column![text(title).size(15), bar.width(Length::Fill), legend].spacing(8).into()
 }
+
+/// A full-width clickable header of a collapsible section. `meta` is shown on the right.
+pub fn accordion_header<'a, M: Clone + 'a>(
+    title: impl text::IntoFragment<'a>,
+    subtitle: Option<&'a str>,
+    meta: String,
+    open: bool,
+    on_press: M,
+) -> Element<'a, M> {
+    let mut titles = column![text(title).size(17)].spacing(2).width(Fill);
+    if let Some(sub) = subtitle {
+        titles = titles.push(text(sub).size(13).color(theme::MUTED));
+    }
+    let content = row![
+        text(if open { "-" } else { "+" }).size(20).color(theme::ACCENT).width(18),
+        titles,
+        text(meta).size(13).color(theme::MUTED),
+    ]
+    .spacing(10)
+    .align_y(Center);
+    iced::widget::button(content)
+        .width(Fill)
+        .padding([10, 14])
+        .style(iced::widget::button::secondary)
+        .on_press(on_press)
+        .into()
+}

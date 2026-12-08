@@ -76,5 +76,5 @@ pub fn view(app: &App) -> Element<'_, Message> {
             );
         }
     }
-    page.into()
+    column![super::boot_menu::card(app), page].spacing(16).into()
 }

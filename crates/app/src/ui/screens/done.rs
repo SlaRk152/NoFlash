@@ -28,6 +28,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     button("Undo and clean up").style(button::secondary).on_press(Message::OpenCleanup),
                 ]
                 .spacing(10),
+                super::tips::done_tips(app),
             ]
             .spacing(16)
             .into()

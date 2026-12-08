@@ -9,11 +9,12 @@ mod util;
 mod widgets;
 mod worker;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use iced::widget::{button, column, container, row, scrollable, text, Space};
 use iced::{Center, Element, Fill, Task, Theme};
-use noflash_core::boot::BootEntry;
+use noflash_core::boot::{BootEntry, MissingEntry};
 use noflash_core::disk::{InstallPlan, PreparedPartition};
 use noflash_core::distro::DistroRelease;
 use noflash_core::iso::IsoImage;
@@ -74,6 +75,19 @@ pub(crate) enum DoneState {
     Failed { error: AppError, back: Screen },
 }
 
+/// What the saved boot-menu snapshot says about dropped firmware entries.
+pub(crate) enum BootMenuState {
+    Checking,
+    Checked(Vec<MissingEntry>),
+    Failed(AppError),
+}
+
+pub(crate) enum RestoreState {
+    Idle,
+    Working,
+    Finished(Result<Vec<MissingEntry>, AppError>),
+}
+
 pub(crate) enum CleanupState {
     Idle,
     Working,
@@ -96,6 +110,9 @@ pub(crate) struct App {
     path_input: String,
     inspecting: bool,
     source_error: Option<AppError>,
+    catalog_open: bool,
+    open_groups: HashSet<usize>,
+    open_tips: HashSet<&'static str>,
 
     // Check
     iso: Option<IsoImage>,
@@ -114,6 +131,11 @@ pub(crate) struct App {
     cleanup: CleanupState,
     cleanup_confirmed: bool,
     cleanup_return: Screen,
+
+    // Boot menu protection
+    boot_menu: BootMenuState,
+    restore: RestoreState,
+    restore_confirmed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +161,13 @@ pub(crate) enum Message {
     RunCleanup,
     CleanupDone(Result<(), AppError>),
     StartOver,
+    ToggleCatalog,
+    ToggleGroup(usize),
+    ToggleTip(&'static str),
+    BootMenuChecked(Result<Vec<MissingEntry>, AppError>),
+    ToggleRestoreConfirm(bool),
+    RunRestore,
+    Restored(Result<Vec<MissingEntry>, AppError>),
 }
 
 impl App {
@@ -150,6 +179,9 @@ impl App {
             path_input: String::new(),
             inspecting: false,
             source_error: None,
+            catalog_open: false,
+            open_groups: HashSet::from([0]),
+            open_tips: HashSet::new(),
             iso: None,
             checks: None,
             plan: Loadable::Loading,
@@ -160,9 +192,17 @@ impl App {
             cleanup: CleanupState::Idle,
             cleanup_confirmed: false,
             cleanup_return: Screen::Source,
+            boot_menu: BootMenuState::Checking,
+            restore: RestoreState::Idle,
+            restore_confirmed: false,
         };
-        let task = app.load_catalog();
+        let task = Task::batch([app.load_catalog(), app.check_boot_menu()]);
         (app, task)
+    }
+
+    fn check_boot_menu(&self) -> Task<Message> {
+        let s = self.services.clone();
+        Task::perform(blocking(move || s.boot_guard.missing_entries()), Message::BootMenuChecked)
     }
 
     fn load_catalog(&self) -> Task<Message> {
@@ -320,6 +360,7 @@ impl App {
                 self.cleanup = CleanupState::Idle;
                 self.cleanup_confirmed = false;
                 self.screen = Screen::Cleanup;
+                return self.check_boot_menu();
             }
             Message::ToggleCleanupConfirm(v) => self.cleanup_confirmed = v,
             Message::RunCleanup => {
@@ -342,6 +383,39 @@ impl App {
                 }
                 self.cleanup_confirmed = false;
                 self.cleanup = CleanupState::Finished(result);
+            }
+            Message::ToggleCatalog => self.catalog_open = !self.catalog_open,
+            Message::ToggleGroup(i) => {
+                if !self.open_groups.remove(&i) {
+                    self.open_groups.insert(i);
+                }
+            }
+            Message::ToggleTip(id) => {
+                if !self.open_tips.remove(id) {
+                    self.open_tips.insert(id);
+                }
+            }
+            Message::BootMenuChecked(result) => {
+                self.boot_menu = match result {
+                    Ok(list) => BootMenuState::Checked(list),
+                    Err(e) => BootMenuState::Failed(e),
+                };
+            }
+            Message::ToggleRestoreConfirm(v) => self.restore_confirmed = v,
+            Message::RunRestore => {
+                if self.restore_confirmed && !matches!(self.restore, RestoreState::Working) {
+                    self.restore = RestoreState::Working;
+                    let s = self.services.clone();
+                    return Task::perform(blocking(move || s.boot_guard.restore_missing(s.mode)), Message::Restored);
+                }
+            }
+            Message::Restored(result) => {
+                self.restore_confirmed = false;
+                let ok = result.is_ok();
+                self.restore = RestoreState::Finished(result);
+                if ok {
+                    return self.check_boot_menu();
+                }
             }
             Message::StartOver => {
                 self.iso = None;

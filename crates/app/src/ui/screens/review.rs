@@ -104,6 +104,12 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
             ]
             .spacing(6)
         ),
+        widgets::notice::<Message>(
+            "Good to know before you start",
+            "Adding a boot entry can make some firmware reorder or drop other boot entries. This has happened on real PCs: an existing Linux entry (Omarchy with Limine) disappeared after an install.\n\nNoFlash saves your boot menu before it changes anything and can restore dropped entries from Clean up. If other Linux systems are installed, please make a backup first.\n\nSome distributions (Arch, Omarchy) may also need Secure Boot turned off in the firmware settings.",
+            theme::WARN,
+        ),
+        super::tips::review_tips(app),
     ]
     .spacing(16);
 

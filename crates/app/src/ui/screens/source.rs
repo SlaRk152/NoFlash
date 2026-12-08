@@ -1,11 +1,10 @@
 //! Screen 1: choose an ISO file or a Linux distribution to download.
 
-use iced::widget::{button, column, row, text, text_input, Space};
+use iced::widget::{button, column, row, text_input};
 use iced::{Center, Element, Fill};
 use noflash_core::distro::{Arch, DistroRelease};
 
-use crate::ui::util::format_bytes;
-use crate::ui::{theme, widgets, App, Loadable, Message};
+use crate::ui::{theme, widgets, App, Message};
 
 /// Never offer Windows downloads; only the host architecture is useful.
 pub fn is_offerable(r: &DistroRelease) -> bool {
@@ -50,48 +49,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
         ));
     }
 
-    let mut list = column![widgets::heading(
-        "Or download a Linux distribution",
-        "Images come from the official sites and are checked before use."
-    )]
-    .spacing(12);
-
-    match &app.catalog {
-        Loadable::Loading => list = list.push(text("Loading the list...").color(theme::MUTED)),
-        Loadable::Failed(e) => {
-            list = list.push(widgets::notice::<Message>(
-                if e.not_available { "The list is not available yet" } else { "Could not load the list" },
-                e.message.clone(),
-                if e.not_available { theme::WARN } else { theme::BAD },
-            ));
-            list = list.push(button("Try again").style(button::secondary).on_press(Message::RetryCatalog));
-        }
-        Loadable::Ready(releases) if releases.is_empty() => {
-            list = list.push(text("No distributions are listed yet. Use your own ISO above.").color(theme::MUTED));
-        }
-        Loadable::Ready(releases) => {
-            for (i, r) in releases.iter().enumerate() {
-                let size = r.size_bytes.map(format_bytes).unwrap_or_else(|| "size unknown".into());
-                list = list.push(
-                    iced::widget::container(
-                        row![
-                            column![
-                                text(format!("{}  {}", r.name, r.version)).size(17),
-                                text(&r.summary).size(14).color(theme::MUTED),
-                                text(size).size(13).color(theme::MUTED),
-                            ]
-                            .spacing(3)
-                            .width(Fill),
-                            Space::new().width(10),
-                            button("Download").padding([8, 18]).on_press_maybe((!app.inspecting).then_some(Message::Download(i))),
-                        ]
-                        .align_y(Center),
-                    )
-                    .padding(14)
-                    .style(theme::inner_card),
-                );
-            }
-        }
+    let mut page = page;
+    if let Some(banner) = super::boot_menu::banner(app) {
+        page = page.push(banner);
     }
-    page.push(widgets::card(list)).into()
+    page.push(super::catalog::view(app))
+        .push(super::tips::before_you_start(app))
+        .into()
 }
