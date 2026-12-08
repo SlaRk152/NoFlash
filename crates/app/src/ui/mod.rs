@@ -33,7 +33,16 @@ pub fn run(services: AppServices) -> iced::Result {
         .font(theme::FONT_SEMIBOLD)
         .default_font(theme::DEFAULT_FONT)
         .theme(|app: &App| -> Theme { theme::iced_theme(app.theme_kind) })
-        .window_size((980.0, 720.0))
+        .window(iced::window::Settings {
+            size: iced::Size::new(980.0, 720.0),
+            icon: iced::window::icon::from_rgba(
+                include_bytes!("../../assets/icon/noflash-64.rgba").to_vec(),
+                64,
+                64,
+            )
+            .ok(),
+            ..Default::default()
+        })
         .run()
 }
 
