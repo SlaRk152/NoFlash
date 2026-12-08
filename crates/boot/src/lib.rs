@@ -5,6 +5,7 @@
 //! writes go to [`firmware::DryRunVars`], which only records them.
 
 pub mod firmware;
+pub mod guard;
 pub mod load_option;
 mod sys;
 pub mod uefi;

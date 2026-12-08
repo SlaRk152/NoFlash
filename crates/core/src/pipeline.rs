@@ -1,7 +1,7 @@
 //! The order of the install steps. Generic over the traits, so it is the same
 //! in dry-run tests and in the real application.
 
-use crate::boot::{BootEntry, BootManager};
+use crate::boot::{BootEntry, BootManager, BootMenuGuard};
 use crate::disk::{DiskManager, InstallPlan, PreparedPartition};
 use crate::iso::IsoExtractor;
 use crate::progress::{CancelToken, ProgressEvent, ProgressSink, Stage};
@@ -11,6 +11,7 @@ pub struct Services<'a> {
     pub disk: &'a dyn DiskManager,
     pub iso: &'a dyn IsoExtractor,
     pub boot: &'a dyn BootManager,
+    pub boot_guard: &'a dyn BootMenuGuard,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +34,14 @@ pub fn run_install(
         return Err(crate::Error::NotUefi);
     }
     cancel.check()?;
+
+    // Save the current boot menu before anything changes, so entries the firmware
+    // may drop later can be restored. In a dry run a failed read (no admin rights) is fine.
+    match services.boot_guard.snapshot() {
+        Ok(snapshot) => services.boot_guard.save_snapshot(&snapshot, plan.mode)?,
+        Err(err) if plan.mode == crate::ExecutionMode::Real => return Err(err),
+        Err(_) => {}
+    }
 
     let partition = services.disk.prepare(plan, progress, cancel)?;
 

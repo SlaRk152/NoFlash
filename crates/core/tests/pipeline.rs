@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use noflash_core::boot::{BootEntry, BootManager, SecureBootState};
+use noflash_core::boot::{BootEntry, BootManager, BootMenuGuard, BootMenuSnapshot, MissingEntry, SecureBootState};
 use noflash_core::disk::{DiskManager, InstallPlan, PartitionStyle, PreparedPartition, VolumeInfo};
 use noflash_core::iso::{IsoExtractor, IsoImage, IsoKind};
 use noflash_core::pipeline::{Services, run_install};
@@ -63,6 +63,22 @@ impl IsoExtractor for FakeIso<'_> {
     }
 }
 
+impl BootMenuGuard for FakeBoot<'_> {
+    fn snapshot(&self) -> Result<BootMenuSnapshot> {
+        self.0.push("snapshot");
+        Ok(BootMenuSnapshot::default())
+    }
+    fn save_snapshot(&self, _: &BootMenuSnapshot, _: ExecutionMode) -> Result<()> {
+        Ok(())
+    }
+    fn missing_entries(&self) -> Result<Vec<MissingEntry>> {
+        Ok(Vec::new())
+    }
+    fn restore_missing(&self, _: ExecutionMode) -> Result<Vec<MissingEntry>> {
+        Ok(Vec::new())
+    }
+}
+
 impl BootManager for FakeBoot<'_> {
     fn is_uefi(&self) -> Result<bool> {
         Ok(true)
@@ -112,16 +128,16 @@ fn plan() -> InstallPlan {
 fn runs_steps_in_order() {
     let log = Log::default();
     let (d, i, b) = (FakeDisk(&log), FakeIso(&log, false), FakeBoot(&log));
-    let services = Services { disk: &d, iso: &i, boot: &b };
+    let services = Services { disk: &d, iso: &i, boot: &b, boot_guard: &b };
     run_install(&services, &plan(), &NoProgress, &CancelToken::new()).unwrap();
-    assert_eq!(*log.0.lock().unwrap(), ["prepare", "extract", "boot_once"]);
+    assert_eq!(*log.0.lock().unwrap(), ["snapshot", "prepare", "extract", "boot_once"]);
 }
 
 #[test]
 fn removes_partition_when_extract_fails() {
     let log = Log::default();
     let (d, i, b) = (FakeDisk(&log), FakeIso(&log, true), FakeBoot(&log));
-    let services = Services { disk: &d, iso: &i, boot: &b };
+    let services = Services { disk: &d, iso: &i, boot: &b, boot_guard: &b };
     assert!(run_install(&services, &plan(), &NoProgress, &CancelToken::new()).is_err());
-    assert_eq!(*log.0.lock().unwrap(), ["prepare", "extract", "remove"]);
+    assert_eq!(*log.0.lock().unwrap(), ["snapshot", "prepare", "extract", "remove"]);
 }

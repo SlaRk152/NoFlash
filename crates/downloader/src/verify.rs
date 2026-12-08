@@ -184,6 +184,7 @@ mod tests {
             iso_url: format!("https://example.org/{file}"),
             iso_file_name: file.into(),
             checksum,
+            unsigned_checksums_url: None,
             signature: info,
             size_bytes: None,
             homepage: "https://example.org".into(),

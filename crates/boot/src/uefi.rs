@@ -1,6 +1,7 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use noflash_core::boot::{BootEntry, BootManager, SecureBootState};
+use noflash_core::boot::{BootEntry, BootManager, BootMenuGuard, BootMenuSnapshot, MissingEntry, SecureBootState};
 use noflash_core::disk::PreparedPartition;
 use noflash_core::{Error, ExecutionMode, Result};
 
@@ -17,18 +18,19 @@ const MAX_PROBE: u16 = 0x0400;
 /// `BootOrder` is never changed, so after one boot the firmware returns to Windows.
 pub struct UefiBootManager {
     vars: Arc<dyn FirmwareVars>,
+    backup_file: PathBuf,
 }
 
 impl Default for UefiBootManager {
     fn default() -> Self {
-        Self { vars: Arc::new(SystemVars) }
+        Self { vars: Arc::new(SystemVars), backup_file: crate::guard::default_backup_file() }
     }
 }
 
 impl UefiBootManager {
-    /// For tests: any variable store.
-    pub fn with_vars(vars: Arc<dyn FirmwareVars>) -> Self {
-        Self { vars }
+    /// For tests: any variable store and backup file.
+    pub fn with_vars(vars: Arc<dyn FirmwareVars>, backup_file: PathBuf) -> Self {
+        Self { vars, backup_file }
     }
 
     fn real_mode_allowed(&self, mode: ExecutionMode) -> Result<()> {
@@ -135,6 +137,37 @@ impl BootManager for UefiBootManager {
     }
 }
 
+impl BootMenuGuard for UefiBootManager {
+    fn snapshot(&self) -> Result<BootMenuSnapshot> {
+        crate::guard::take(&*self.vars)
+    }
+
+    fn save_snapshot(&self, snapshot: &BootMenuSnapshot, mode: ExecutionMode) -> Result<()> {
+        if mode == ExecutionMode::DryRun {
+            return Ok(());
+        }
+        crate::guard::save(&self.backup_file, snapshot)
+    }
+
+    fn missing_entries(&self) -> Result<Vec<MissingEntry>> {
+        match crate::guard::load(&self.backup_file)? {
+            Some(saved) => crate::guard::missing(&*self.vars, &saved),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn restore_missing(&self, mode: ExecutionMode) -> Result<Vec<MissingEntry>> {
+        let Some(saved) = crate::guard::load(&self.backup_file)? else {
+            return Ok(Vec::new());
+        };
+        if mode == ExecutionMode::DryRun {
+            return crate::guard::restore(&DryRunVars::new(&*self.vars), &saved);
+        }
+        self.real_mode_allowed(mode)?;
+        crate::guard::restore(&*self.vars, &saved)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -193,7 +226,7 @@ mod tests {
     fn manager_in_dry_run_never_touches_store() {
         let v = Arc::new(vars_with_existing());
         let before = v.0.lock().unwrap().clone();
-        let m = UefiBootManager::with_vars(v.clone());
+        let m = UefiBootManager::with_vars(v.clone(), std::env::temp_dir().join("noflash-unused.txt"));
         // Partition prepared in dry run, even if the caller says Real.
         m.boot_once(&partition(ExecutionMode::DryRun), "NoFlash installer", ExecutionMode::Real).unwrap();
         let entry = BootEntry { id: 0, description: "x".into(), loader_path: DEFAULT_LOADER.into() };

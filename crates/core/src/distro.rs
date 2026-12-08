@@ -42,6 +42,9 @@ pub struct DistroRelease {
     pub iso_file_name: String,
     /// Known in advance when the catalog pins it; otherwise fetched with the signature.
     pub checksum: Option<Checksum>,
+    /// Official checksum list for distributions that publish no signature (HTTPS is then
+    /// the only trust anchor). Ignored when `signature` is set.
+    pub unsigned_checksums_url: Option<String>,
     pub signature: Option<SignatureInfo>,
     pub size_bytes: Option<u64>,
     pub homepage: String,

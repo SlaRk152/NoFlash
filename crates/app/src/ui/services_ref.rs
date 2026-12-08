@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use noflash_core::boot::BootManager;
+use noflash_core::boot::{BootManager, BootMenuGuard};
 use noflash_core::disk::DiskManager;
 use noflash_core::distro::{DistroCatalog, Downloader, Verifier};
 use noflash_core::iso::IsoExtractor;
@@ -18,6 +18,7 @@ pub struct Services {
     pub disk: Arc<dyn DiskManager>,
     pub iso: Arc<dyn IsoExtractor>,
     pub boot: Arc<dyn BootManager>,
+    pub boot_guard: Arc<dyn BootMenuGuard>,
     pub mode: ExecutionMode,
 }
 
@@ -30,6 +31,7 @@ impl From<AppServices> for Services {
             disk: s.disk,
             iso: s.iso,
             boot: s.boot,
+            boot_guard: s.boot_guard,
             mode: s.mode,
         }
     }

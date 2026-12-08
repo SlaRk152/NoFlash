@@ -122,7 +122,7 @@ fn run(
             Ok(JobOutput::Downloaded(s.iso.inspect(&path)?))
         }
         Job::Install(plan) => {
-            let svc = pipeline::Services { disk: &*s.disk, iso: &*s.iso, boot: &*s.boot };
+            let svc = pipeline::Services { disk: &*s.disk, iso: &*s.iso, boot: &*s.boot, boot_guard: &*s.boot_guard };
             Ok(JobOutput::Installed(pipeline::run_install(&svc, &plan, sink, cancel)?))
         }
     }
