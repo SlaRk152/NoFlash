@@ -22,15 +22,27 @@ pub fn partition_size(iso_bytes: u64) -> u64 {
 
 /// Checks that `size` can be taken from `vol`.
 pub fn check_room(vol: &VolumeInfo, size: u64) -> Result<()> {
-    if size > FAT32_MAX_VOLUME {
+    check_room_all(vol, &[size])
+}
+
+/// Total shrink for a set of partitions.
+pub fn total_size(sizes: &[u64]) -> u64 {
+    sizes.iter().sum()
+}
+
+/// Checks that all partitions fit: each obeys the FAT32 volume limit, and together
+/// they leave [`KEEP_FREE`] free on `vol` and stay within what Windows lets it shrink.
+pub fn check_room_all(vol: &VolumeInfo, sizes: &[u64]) -> Result<()> {
+    if sizes.iter().any(|&s| s > FAT32_MAX_VOLUME) {
         return Err(Error::Unsupported("the image is too large for a FAT32 partition (over 32 GiB)".into()));
     }
-    let needed = size + KEEP_FREE;
+    let total = total_size(sizes);
+    let needed = total + KEEP_FREE;
     if vol.free_bytes < needed {
         return Err(Error::InsufficientSpace { needed, available: vol.free_bytes });
     }
     match vol.max_shrink_bytes {
-        Some(max) if max < size => Err(Error::InsufficientSpace { needed: size, available: max }),
+        Some(max) if max < total => Err(Error::InsufficientSpace { needed: total, available: max }),
         _ => Ok(()),
     }
 }
@@ -70,5 +82,24 @@ mod tests {
         assert!(matches!(check_room(&vol(11 * GIB, None), size), Err(Error::InsufficientSpace { .. })));
         assert!(matches!(check_room(&vol(100 * GIB, Some(GIB)), size), Err(Error::InsufficientSpace { .. })));
         assert!(matches!(check_room(&vol(100 * GIB, None), 40 * GIB), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn totals_add_up_and_each_slot_obeys_fat32() {
+        let a = partition_size(3 * GIB);
+        let b = partition_size(2 * GIB);
+        assert_eq!(total_size(&[a, b]), a + b);
+        // Each fits alone, together they break the 10 GiB reserve.
+        let free = a + b + KEEP_FREE - MIB;
+        assert!(check_room(&vol(free, None), a).is_ok());
+        assert!(check_room(&vol(free, None), b).is_ok());
+        assert!(matches!(check_room_all(&vol(free, None), &[a, b]), Err(Error::InsufficientSpace { .. })));
+        assert!(check_room_all(&vol(free + MIB, None), &[a, b]).is_ok());
+        // Windows can shrink less than the total.
+        assert!(matches!(check_room_all(&vol(100 * GIB, Some(a)), &[a, b]), Err(Error::InsufficientSpace { .. })));
+        // One slot over 32 GiB is refused even with room for the total.
+        assert!(matches!(check_room_all(&vol(500 * GIB, None), &[a, 33 * GIB]), Err(Error::Unsupported(_))));
+        // Two slots of 20 GiB are fine individually and in total.
+        assert!(check_room_all(&vol(500 * GIB, None), &[20 * GIB, 20 * GIB]).is_ok());
     }
 }

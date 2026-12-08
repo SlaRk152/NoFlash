@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use noflash_core::disk::{DiskManager, InstallPlan, PartitionStyle, PreparedPartition, VolumeInfo};
+use noflash_core::disk::{DiskManager, InstallPlan, IsoSlot, PartitionStyle, PreparedPartition, VolumeInfo, MAX_SLOTS};
 use noflash_core::iso::IsoImage;
 use noflash_core::progress::{CancelToken, ProgressEvent, ProgressSink, Stage};
 use noflash_core::{Error, ExecutionMode, Result};
@@ -105,50 +105,101 @@ impl WindowsDiskManager {
 }
 
 /// Checks that need no disk access. Shared by `plan` and the tests.
-pub(crate) fn build_plan(sys: &SystemVolume, iso: &IsoImage, mode: ExecutionMode) -> Result<InstallPlan> {
+pub(crate) fn build_plan(sys: &SystemVolume, isos: &[IsoImage], mode: ExecutionMode) -> Result<InstallPlan> {
     if sys.style != PartitionStyle::Gpt {
         return Err(Error::Unsupported("only GPT disks are supported".into()));
     }
-    if !iso.uefi_bootable {
-        return Err(Error::InvalidIso("the image cannot boot in UEFI mode".into()));
+    if isos.is_empty() || isos.len() > MAX_SLOTS {
+        return Err(Error::Unsupported(format!("an install takes 1 to {MAX_SLOTS} images")));
     }
-    if iso.largest_file_bytes > FAT32_MAX_FILE {
-        return Err(Error::Unsupported("the image has a file of 4 GiB or more, which FAT32 cannot hold".into()));
+    for iso in isos {
+        if !iso.uefi_bootable {
+            return Err(Error::InvalidIso("the image cannot boot in UEFI mode".into()));
+        }
+        if iso.largest_file_bytes > FAT32_MAX_FILE {
+            return Err(Error::Unsupported("the image has a file of 4 GiB or more, which FAT32 cannot hold".into()));
+        }
     }
-    let size = sizing::partition_size(iso.size_bytes);
-    sizing::check_room(&sys.info, size)?;
+    let sizes: Vec<u64> = isos.iter().map(|i| sizing::partition_size(i.size_bytes)).collect();
+    sizing::check_room_all(&sys.info, &sizes)?;
+    let labels = assign_labels(isos);
+    let slots = isos
+        .iter()
+        .zip(sizes)
+        .zip(labels)
+        .map(|((iso, partition_bytes), label)| IsoSlot { name: slot_name(iso), iso: iso.clone(), partition_bytes, label })
+        .collect();
     Ok(InstallPlan {
-        iso: iso.clone(),
+        slots,
+        boot_first: 0,
         source_volume: sys.info.clone(),
         partition_style: sys.style.clone(),
-        new_partition_bytes: size,
-        label: partition_label(iso),
         // Resizing works with protection on; only the boot change needs it suspended.
         suspend_bitlocker: sys.info.bitlocker_on,
         mode,
     })
 }
 
-/// Linux live images find their files by volume label (for example Arch uses
-/// `archisolabel=ARCH_202612`), so the FAT32 partition takes the ISO label when
-/// it is a valid FAT label: at most 11 characters, upper-case letters, digits, `_` or `-`.
-pub(crate) fn partition_label(iso: &IsoImage) -> String {
+/// The ISO's own label when it is a valid FAT label: at most 11 characters,
+/// upper-case letters, digits, `_` or `-`. Linux live images find their files by
+/// volume label (for example Arch uses `archisolabel=ARCH_202612`).
+fn valid_iso_label(iso: &IsoImage) -> Option<&str> {
     match iso.volume_label.as_deref() {
-        Some(l) if !l.is_empty() && l.len() <= 11 && l.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'-') => l.to_owned(),
-        _ => LABEL.to_owned(),
+        Some(l) if !l.is_empty() && l.len() <= 11 && l.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'-') => Some(l),
+        _ => None,
     }
 }
 
-/// The partition a dry run pretends to create: right after the shrunk volume.
-pub(crate) fn dry_run_partition(sys: &SystemVolume, plan: &InstallPlan) -> PreparedPartition {
-    let size = plan.new_partition_bytes;
+/// Label for a single image: its own when valid, otherwise "NOFLASH".
+pub(crate) fn partition_label(iso: &IsoImage) -> String {
+    valid_iso_label(iso).map_or_else(|| LABEL.to_owned(), str::to_owned)
+}
+
+/// One label per image, unique within the install. An image keeps its own label when
+/// it is valid and not taken by an earlier image; otherwise it gets "NOFLASH" (alone)
+/// or "NOFLASH1", "NOFLASH2"... (the first free number from its position on).
+/// Two images with the same label therefore get distinct labels, and the config
+/// files of the second are retargeted to its new label.
+pub(crate) fn assign_labels(isos: &[IsoImage]) -> Vec<String> {
+    if let [one] = isos {
+        return vec![partition_label(one)];
+    }
+    let own: Vec<Option<&str>> = isos.iter().map(valid_iso_label).collect();
+    let mut labels: Vec<String> = Vec::with_capacity(isos.len());
+    let taken = |labels: &[String], cand: &str| labels.iter().any(|l| l.eq_ignore_ascii_case(cand));
+    for (i, own_label) in own.iter().enumerate() {
+        let keep = own_label.filter(|l| !taken(&labels, l));
+        let label = keep.map(str::to_owned).unwrap_or_else(|| {
+            // A generated name must not steal the own label of a later image.
+            (i + 1..)
+                .map(|n| format!("{LABEL}{n}"))
+                .find(|c| !taken(&labels, c) && !own[i + 1..].iter().flatten().any(|o| o.eq_ignore_ascii_case(c)))
+                .expect("endless range")
+        });
+        labels.push(label);
+    }
+    labels
+}
+
+/// A short name for the boot menu: the file name without ".iso", else the label.
+pub(crate) fn slot_name(iso: &IsoImage) -> String {
+    let stem = iso.path.file_stem().map(|s| s.to_string_lossy().trim().to_owned()).filter(|s| !s.is_empty());
+    let name = stem.or_else(|| iso.volume_label.clone()).unwrap_or_else(|| "installer".to_owned());
+    name.chars().take(48).collect()
+}
+
+/// The partition a dry run pretends to create for `slot`: after the shrunk volume,
+/// below the partitions of the slots before it (as the real run creates them).
+pub(crate) fn dry_run_partition(sys: &SystemVolume, plan: &InstallPlan, slot: usize) -> PreparedPartition {
+    let size = plan.slots[slot].partition_bytes;
+    let used: u64 = plan.slots[..=slot].iter().map(|s| s.partition_bytes).sum();
     PreparedPartition {
         disk_number: sys.info.disk_number,
-        partition_number: sys.info.partition_number + 1,
+        partition_number: sys.info.partition_number + 1 + slot as u32,
         mount_path: PathBuf::from(r"\\?\NoFlash-dry-run\"),
         partition_guid: Some("{00000000-0000-0000-0000-000000000000}".into()),
-        label: plan.label.clone(),
-        offset_bytes: (sys.offset_bytes + sys.info.size_bytes - size) / MIB * MIB,
+        label: plan.slots[slot].label.clone(),
+        offset_bytes: (sys.offset_bytes + sys.info.size_bytes - used) / MIB * MIB,
         size_bytes: size,
         sector_size: sys.sector_size,
         mode: ExecutionMode::DryRun,
@@ -164,20 +215,31 @@ impl DiskManager for WindowsDiskManager {
         Ok(self.query()?.info)
     }
 
-    fn plan(&self, iso: &IsoImage, mode: ExecutionMode) -> Result<InstallPlan> {
-        build_plan(&self.query()?, iso, mode)
+    fn plan(&self, isos: &[IsoImage], mode: ExecutionMode) -> Result<InstallPlan> {
+        build_plan(&self.query()?, isos, mode)
     }
 
     fn prepare(
         &self,
         plan: &InstallPlan,
+        slot: usize,
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<PreparedPartition> {
         let sys = self.query()?;
+        let this = plan.slots.get(slot).ok_or_else(|| Error::Disk("no such image slot".into()))?;
+        if sys.style != PartitionStyle::Gpt {
+            return Err(Error::Unsupported("only GPT disks are supported".into()));
+        }
         // Re-check against the current state: free space may have changed since the plan.
-        build_plan(&sys, &plan.iso, plan.mode)?;
-        let size = plan.new_partition_bytes;
+        // In a real run the earlier slots are already taken from the volume, so only this
+        // slot is checked; a dry run has shrunk nothing and checks this and the later slots together.
+        let still_needed: Vec<u64> = match plan.mode {
+            ExecutionMode::Real => vec![this.partition_bytes],
+            ExecutionMode::DryRun => plan.slots[slot..].iter().map(|s| s.partition_bytes).collect(),
+        };
+        sizing::check_room_all(&sys.info, &still_needed)?;
+        let size = this.partition_bytes;
         let letter = sys.info.drive_letter.unwrap_or('C');
 
         if plan.mode == ExecutionMode::DryRun {
@@ -185,14 +247,14 @@ impl DiskManager for WindowsDiskManager {
             cancel.check()?;
             step(progress, Stage::CreatingPartition, format!("Dry run: would create a {} MiB partition", size / MIB));
             cancel.check()?;
-            step(progress, Stage::Formatting, format!("Dry run: would format it as FAT32 \"{}\"", plan.label));
-            return Ok(dry_run_partition(&sys, plan));
+            step(progress, Stage::Formatting, format!("Dry run: would format it as FAT32 \"{}\"", this.label));
+            return Ok(dry_run_partition(&sys, plan, slot));
         }
 
         if !is_elevated() {
             return Err(Error::NotElevated);
         }
-        real::prepare(&sys, plan, progress, cancel)
+        real::prepare(&sys, plan, slot, progress, cancel)
     }
 
     fn suspend_bitlocker_once(&self, mode: ExecutionMode) -> Result<()> {
@@ -223,10 +285,14 @@ mod real {
     pub fn prepare(
         sys: &SystemVolume,
         plan: &InstallPlan,
+        slot: usize,
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<PreparedPartition> {
-        let size = plan.new_partition_bytes;
+        // `sys` was queried just now, so after an earlier slot the volume already ends
+        // where that slot's partition begins, and this partition goes right below it.
+        let this = &plan.slots[slot];
+        let size = this.partition_bytes;
         let disk = sys.info.disk_number;
         let part = sys.info.partition_number;
         let new_size = sys.info.size_bytes - size;
@@ -241,7 +307,7 @@ mod real {
         let created = (|| -> Result<PreparedPartition> {
             cancel.check()?;
             step(progress, Stage::CreatingPartition, "Creating the NoFlash partition".into());
-            let label = ps::quote(&plan.label);
+            let label = ps::quote(&this.label);
             let out = ps::run(&format!(
                 "$p = New-Partition -DiskNumber {disk} -Offset {offset} -Size {size} -GptType '{BASIC_DATA}' -AssignDriveLetter\n\
                  \"partition=$($p.PartitionNumber)\"\n\
@@ -263,7 +329,7 @@ mod real {
                 partition_number: kv.num("partition")?,
                 mount_path: PathBuf::from(format!("{letter}:\\")),
                 partition_guid: kv.str("guid").map(str::to_owned),
-                label: plan.label.clone(),
+                label: this.label.clone(),
                 offset_bytes: kv.num("offset")?,
                 size_bytes: kv.num("size")?,
                 sector_size: sys.sector_size,
@@ -359,38 +425,103 @@ mod tests {
         assert!(!parse_system_volume(&kv("GPT", "")).unwrap().info.bitlocker_on);
     }
 
+    fn labelled(path: &str, label: Option<&str>) -> IsoImage {
+        IsoImage { path: path.into(), volume_label: label.map(str::to_owned), ..iso() }
+    }
+
     #[test]
     fn plan_rules() {
         let gpt = parse_system_volume(&kv("GPT", "2")).unwrap();
-        let p = build_plan(&gpt, &iso(), ExecutionMode::DryRun).unwrap();
-        assert_eq!(p.label, "ARCH");
+        let p = build_plan(&gpt, &[iso()], ExecutionMode::DryRun).unwrap();
+        assert_eq!(p.slots.len(), 1);
+        assert_eq!(p.boot_first, 0);
+        assert_eq!(p.slots[0].label, "ARCH");
+        assert_eq!(p.slots[0].name, "arch");
         let mut long = iso();
         long.volume_label = Some("Fedora-WS-Live-45".into());
         assert_eq!(partition_label(&long), LABEL);
         long.volume_label = Some("ARCH_202612".into());
         assert_eq!(partition_label(&long), "ARCH_202612");
-        assert_eq!(p.new_partition_bytes % MIB, 0);
+        assert_eq!(p.slots[0].partition_bytes % MIB, 0);
 
         let mbr = parse_system_volume(&kv("MBR", "2")).unwrap();
-        assert!(matches!(build_plan(&mbr, &iso(), ExecutionMode::DryRun), Err(Error::Unsupported(_))));
+        assert!(matches!(build_plan(&mbr, &[iso()], ExecutionMode::DryRun), Err(Error::Unsupported(_))));
         let bl = parse_system_volume(&kv("GPT", "1")).unwrap();
-        assert!(build_plan(&bl, &iso(), ExecutionMode::DryRun).unwrap().suspend_bitlocker);
+        assert!(build_plan(&bl, &[iso()], ExecutionMode::DryRun).unwrap().suspend_bitlocker);
         assert!(!p.suspend_bitlocker);
         let mut big = iso();
         big.largest_file_bytes = 5 * GIB;
-        assert!(build_plan(&gpt, &big, ExecutionMode::DryRun).is_err());
+        assert!(build_plan(&gpt, &[big], ExecutionMode::DryRun).is_err());
         let mut nouefi = iso();
         nouefi.uefi_bootable = false;
-        assert!(matches!(build_plan(&gpt, &nouefi, ExecutionMode::DryRun), Err(Error::InvalidIso(_))));
+        assert!(matches!(build_plan(&gpt, &[nouefi], ExecutionMode::DryRun), Err(Error::InvalidIso(_))));
+        assert!(matches!(build_plan(&gpt, &[], ExecutionMode::DryRun), Err(Error::Unsupported(_))));
+        let five = vec![iso(); MAX_SLOTS + 1];
+        assert!(matches!(build_plan(&gpt, &five, ExecutionMode::DryRun), Err(Error::Unsupported(_))));
     }
 
     #[test]
-    fn dry_run_partition_is_aligned_and_marked() {
+    fn multi_plan_totals_and_labels() {
+        let gpt = parse_system_volume(&kv("GPT", "2")).unwrap();
+        let isos = [labelled("a.iso", Some("ARCH")), labelled("b.iso", Some("ARCH")), labelled("c.iso", Some("Too Long Label 1"))];
+        let p = build_plan(&gpt, &isos, ExecutionMode::DryRun).unwrap();
+        assert_eq!(p.slots.len(), 3);
+        assert_eq!(p.total_bytes(), p.slots.iter().map(|s| s.partition_bytes).sum::<u64>());
+        assert_eq!(p.total_bytes(), 3 * sizing::partition_size(iso().size_bytes));
+        let labels: Vec<_> = p.slots.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["ARCH", "NOFLASH2", "NOFLASH3"]);
+
+        // Too much in total although each fits: the total is checked against C:.
+        let mut huge = iso();
+        huge.size_bytes = 30 * GIB;
+        let four = vec![huge; 4];
+        let mut tight = gpt;
+        tight.info.free_bytes = 100 * GIB;
+        assert!(matches!(build_plan(&tight, &four, ExecutionMode::DryRun), Err(Error::InsufficientSpace { .. })));
+    }
+
+    #[test]
+    fn labels_are_unique_and_valid() {
+        let l = |isos: &[IsoImage]| assign_labels(isos);
+        // One image: unchanged behaviour.
+        assert_eq!(l(&[labelled("a.iso", None)]), ["NOFLASH"]);
+        assert_eq!(l(&[labelled("a.iso", Some("UBUNTU_26"))]), ["UBUNTU_26"]);
+        // Same label twice (two Ubuntu versions): distinct.
+        assert_eq!(l(&[labelled("a.iso", Some("UBUNTU")), labelled("b.iso", Some("UBUNTU"))]), ["UBUNTU", "NOFLASH2"]);
+        // Invalid labels get numbered by position.
+        assert_eq!(l(&[labelled("a.iso", None), labelled("b.iso", Some("lower"))]), ["NOFLASH1", "NOFLASH2"]);
+        // A generated name never takes a later image's own valid label.
+        assert_eq!(
+            l(&[labelled("a.iso", None), labelled("b.iso", Some("NOFLASH1"))]),
+            ["NOFLASH2", "NOFLASH1"]
+        );
+        // Case-insensitive uniqueness, always valid FAT labels.
+        for set in [
+            vec![labelled("a", Some("X")), labelled("b", Some("X")), labelled("c", Some("X")), labelled("d", Some("X"))],
+            vec![labelled("a", None), labelled("b", None), labelled("c", None), labelled("d", None)],
+        ] {
+            let got = l(&set);
+            let mut seen: Vec<String> = got.iter().map(|s| s.to_ascii_uppercase()).collect();
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), got.len());
+            assert!(got.iter().all(|s| s.len() <= 11));
+        }
+    }
+
+    #[test]
+    fn dry_run_partitions_are_aligned_marked_and_stacked() {
         let sys = parse_system_volume(&kv("GPT", "2")).unwrap();
-        let plan = build_plan(&sys, &iso(), ExecutionMode::DryRun).unwrap();
-        let p = dry_run_partition(&sys, &plan);
-        assert_eq!(p.mode, ExecutionMode::DryRun);
-        assert_eq!(p.offset_bytes % MIB, 0);
-        assert_eq!(p.size_bytes, plan.new_partition_bytes);
+        let plan = build_plan(&sys, &[iso(), labelled("b.iso", Some("B"))], ExecutionMode::DryRun).unwrap();
+        let p0 = dry_run_partition(&sys, &plan, 0);
+        let p1 = dry_run_partition(&sys, &plan, 1);
+        assert_eq!(p0.mode, ExecutionMode::DryRun);
+        assert_eq!(p0.offset_bytes % MIB, 0);
+        assert_eq!(p0.size_bytes, plan.slots[0].partition_bytes);
+        assert_eq!(p0.label, "ARCH");
+        assert_eq!(p1.label, "B");
+        // The second partition sits right below the first.
+        assert_eq!(p1.offset_bytes + p1.size_bytes, p0.offset_bytes);
+        assert_ne!(p0.partition_number, p1.partition_number);
     }
 }

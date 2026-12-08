@@ -27,20 +27,42 @@ pub enum PartitionStyle {
     Mbr,
 }
 
+/// Most images one install can take: one partition and one boot entry each.
+pub const MAX_SLOTS: usize = 4;
+
+/// One image and the partition it gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsoSlot {
+    pub iso: IsoImage,
+    /// Short name for the user and the boot entry ("NoFlash: <name>").
+    pub name: String,
+    /// Size of the new FAT32 partition.
+    pub partition_bytes: u64,
+    /// Label of the new partition. Unique within one install: the ISO's own label
+    /// when it is valid and not taken, otherwise "NOFLASH" (one image) or "NOFLASH1", "NOFLASH2"...
+    pub label: String,
+}
+
 /// What NoFlash is about to do, shown to the user before anything changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallPlan {
-    pub iso: IsoImage,
+    /// One slot per image, in creation order (1..=[`MAX_SLOTS`]).
+    pub slots: Vec<IsoSlot>,
+    /// Index of the slot the computer starts at the next restart.
+    pub boot_first: usize,
     pub source_volume: VolumeInfo,
     pub partition_style: PartitionStyle,
-    /// Size of the new FAT32 partition.
-    pub new_partition_bytes: u64,
-    /// Label of the new partition, such as "NOFLASH".
-    pub label: String,
     /// BitLocker is on for the source volume: protection is suspended for one
     /// restart right before the boot step, so Windows does not ask for the recovery key.
     pub suspend_bitlocker: bool,
     pub mode: ExecutionMode,
+}
+
+impl InstallPlan {
+    /// How much the source volume shrinks in total.
+    pub fn total_bytes(&self) -> u64 {
+        self.slots.iter().map(|s| s.partition_bytes).sum()
+    }
 }
 
 /// The partition NoFlash created and filled.
@@ -69,14 +91,16 @@ pub trait DiskManager: Send + Sync {
     fn system_volume(&self) -> Result<VolumeInfo>;
 
     /// Checks the system (admin rights, BitLocker, free space, FAT32 limits)
-    /// and builds a plan. Changes nothing.
-    fn plan(&self, iso: &IsoImage, mode: ExecutionMode) -> Result<InstallPlan>;
+    /// and builds a plan for one partition per image. Changes nothing.
+    fn plan(&self, isos: &[IsoImage], mode: ExecutionMode) -> Result<InstallPlan>;
 
-    /// Shrinks the source volume, creates and formats the FAT32 partition
-    /// and mounts it. Does not copy files.
+    /// Shrinks the source volume by the size of `plan.slots[slot]`, creates and formats
+    /// its FAT32 partition and mounts it. Does not copy files. Called once per slot,
+    /// in order: each partition is created right below the previous one.
     fn prepare(
         &self,
         plan: &InstallPlan,
+        slot: usize,
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<PreparedPartition>;
@@ -87,5 +111,7 @@ pub trait DiskManager: Send + Sync {
     fn suspend_bitlocker_once(&self, mode: ExecutionMode) -> Result<()>;
 
     /// Undo: deletes the NoFlash partition and gives the space back to the source volume.
+    /// With several partitions, remove the one nearest the end of the disk first
+    /// (see [`crate::pipeline::remove_installed`]), so the freed space is always next to the volume.
     fn remove(&self, partition: &PreparedPartition, mode: ExecutionMode) -> Result<()>;
 }

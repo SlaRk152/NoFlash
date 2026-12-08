@@ -3,6 +3,14 @@
 use crate::disk::PreparedPartition;
 use crate::{ExecutionMode, Result};
 
+/// Every NoFlash boot entry description starts with this.
+pub const ENTRY_PREFIX: &str = "NoFlash";
+
+/// "NoFlash: <name>".
+pub fn entry_description(name: &str) -> String {
+    format!("{ENTRY_PREFIX}: {name}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootEntry {
     /// The `Boot####` number.
@@ -25,14 +33,18 @@ pub trait BootManager: Send + Sync {
 
     fn secure_boot(&self) -> Result<SecureBootState>;
 
-    /// Creates a boot entry for the partition and sets `BootNext` to it,
-    /// so the computer starts the installer once and then returns to Windows.
-    fn boot_once(
+    /// Creates a boot entry for the partition. Changes neither `BootOrder` nor `BootNext`.
+    fn add_entry(
         &self,
         partition: &PreparedPartition,
         description: &str,
         mode: ExecutionMode,
     ) -> Result<BootEntry>;
+
+    /// Sets `BootNext` to an existing NoFlash entry, so the computer starts it once at
+    /// the next restart and then returns to Windows. Refuses entries that are not NoFlash's.
+    /// Can be called again later to pick another NoFlash entry.
+    fn set_boot_next(&self, entry: &BootEntry, mode: ExecutionMode) -> Result<()>;
 
     /// Removes the entry and clears `BootNext` if it still points at it.
     fn remove_entry(&self, entry: &BootEntry, mode: ExecutionMode) -> Result<()>;

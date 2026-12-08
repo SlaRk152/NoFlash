@@ -1,7 +1,7 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use noflash_core::boot::{BootEntry, BootManager, BootMenuGuard, BootMenuSnapshot, MissingEntry, SecureBootState};
+use noflash_core::boot::{ENTRY_PREFIX, BootEntry, BootManager, BootMenuGuard, BootMenuSnapshot, MissingEntry, SecureBootState};
 use noflash_core::disk::PreparedPartition;
 use noflash_core::{Error, ExecutionMode, Result};
 
@@ -14,23 +14,26 @@ pub const DEFAULT_LOADER: &str = r"\EFI\BOOT\BOOTX64.EFI";
 /// How many `Boot####` numbers to probe for a free one.
 const MAX_PROBE: u16 = 0x0400;
 
-/// Creates a `Boot####` entry for the NoFlash partition and points `BootNext` at it.
+/// Creates one `Boot####` entry per NoFlash partition and points `BootNext` at the chosen one.
 /// `BootOrder` is never changed, so after one boot the firmware returns to Windows.
 pub struct UefiBootManager {
     vars: Arc<dyn FirmwareVars>,
     backup_file: PathBuf,
+    /// Numbers handed out in a dry run, so several dry-run entries get different ids
+    /// although nothing is written.
+    dry_ids: Mutex<Vec<u16>>,
 }
 
 impl Default for UefiBootManager {
     fn default() -> Self {
-        Self { vars: Arc::new(SystemVars), backup_file: crate::guard::default_backup_file() }
+        Self::with_vars(Arc::new(SystemVars), crate::guard::default_backup_file())
     }
 }
 
 impl UefiBootManager {
     /// For tests: any variable store and backup file.
     pub fn with_vars(vars: Arc<dyn FirmwareVars>, backup_file: PathBuf) -> Self {
-        Self { vars, backup_file }
+        Self { vars, backup_file, dry_ids: Mutex::new(Vec::new()) }
     }
 
     fn real_mode_allowed(&self, mode: ExecutionMode) -> Result<()> {
@@ -66,29 +69,40 @@ pub(crate) fn hard_drive(p: &PreparedPartition) -> Result<HardDrive> {
     })
 }
 
-fn free_boot_id(vars: &dyn FirmwareVars) -> Result<u16> {
+fn free_boot_id(vars: &dyn FirmwareVars, reserved: &[u16]) -> Result<u16> {
     for id in 0..MAX_PROBE {
-        if vars.get(&load_option::boot_var_name(id))?.is_none() {
+        if !reserved.contains(&id) && vars.get(&load_option::boot_var_name(id))?.is_none() {
             return Ok(id);
         }
     }
     Err(Error::Boot("no free Boot#### slot found".into()))
 }
 
-pub(crate) fn boot_once_with(
+/// Writes a new `Boot####` for the partition. `BootOrder` and `BootNext` stay as they are.
+pub(crate) fn add_entry_with(
     vars: &dyn FirmwareVars,
     partition: &PreparedPartition,
     description: &str,
+    reserved: &[u16],
 ) -> Result<BootEntry> {
     let hd = hard_drive(partition)?;
-    let id = free_boot_id(vars)?;
-    let name = load_option::boot_var_name(id);
-    vars.set(&name, &load_option::encode(description, &hd, DEFAULT_LOADER))?;
-    if let Err(err) = vars.set("BootNext", &id.to_le_bytes()) {
-        let _ = vars.delete(&name);
-        return Err(err);
-    }
+    let id = free_boot_id(vars, reserved)?;
+    vars.set(&load_option::boot_var_name(id), &load_option::encode(description, &hd, DEFAULT_LOADER))?;
     Ok(BootEntry { id, description: description.to_owned(), loader_path: DEFAULT_LOADER.to_owned() })
+}
+
+/// Points `BootNext` at an existing NoFlash entry. The entry must exist and still carry
+/// the description NoFlash gave it; anything else is not ours to boot.
+pub(crate) fn set_boot_next_with(vars: &dyn FirmwareVars, entry: &BootEntry) -> Result<()> {
+    if !entry.description.starts_with(ENTRY_PREFIX) {
+        return Err(Error::Boot(format!("\"{}\" is not a NoFlash entry", entry.description)));
+    }
+    let name = load_option::boot_var_name(entry.id);
+    let existing = vars.get(&name)?.ok_or_else(|| Error::Boot(format!("{name} does not exist")))?;
+    if load_option::description(&existing).as_deref() != Some(entry.description.as_str()) {
+        return Err(Error::Boot(format!("{name} does not belong to NoFlash; not touching it")));
+    }
+    vars.set("BootNext", &entry.id.to_le_bytes())
 }
 
 pub(crate) fn remove_with(vars: &dyn FirmwareVars, entry: &BootEntry) -> Result<()> {
@@ -115,17 +129,29 @@ impl BootManager for UefiBootManager {
         Ok(crate::sys::secure_boot())
     }
 
-    fn boot_once(
+    fn add_entry(
         &self,
         partition: &PreparedPartition,
         description: &str,
         mode: ExecutionMode,
     ) -> Result<BootEntry> {
         if is_dry(partition.mode, mode) {
-            return boot_once_with(&DryRunVars::new(&*self.vars), partition, description);
+            let mut ids = self.dry_ids.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = add_entry_with(&DryRunVars::new(&*self.vars), partition, description, &ids)?;
+            ids.push(entry.id);
+            return Ok(entry);
         }
         self.real_mode_allowed(mode)?;
-        boot_once_with(&*self.vars, partition, description)
+        add_entry_with(&*self.vars, partition, description, &[])
+    }
+
+    fn set_boot_next(&self, entry: &BootEntry, mode: ExecutionMode) -> Result<()> {
+        if mode == ExecutionMode::DryRun {
+            // Nothing exists in a dry run (or the entry is a real one that must not be touched).
+            return Ok(());
+        }
+        self.real_mode_allowed(mode)?;
+        set_boot_next_with(&*self.vars, entry)
     }
 
     fn remove_entry(&self, entry: &BootEntry, mode: ExecutionMode) -> Result<()> {
@@ -197,16 +223,37 @@ mod tests {
         v
     }
 
+    const DESC: &str = "NoFlash: ubuntu";
+
     #[test]
-    fn creates_entry_in_first_free_slot_and_sets_boot_next() {
+    fn creates_entries_in_free_slots_and_sets_boot_next_only_when_asked() {
         let v = vars_with_existing();
-        let e = boot_once_with(&v, &partition(ExecutionMode::Real), "NoFlash installer").unwrap();
+        let e = add_entry_with(&v, &partition(ExecutionMode::Real), DESC, &[]).unwrap();
         assert_eq!(e.id, 2);
+        let e2 = add_entry_with(&v, &partition(ExecutionMode::Real), "NoFlash: fedora", &[]).unwrap();
+        assert_eq!(e2.id, 3);
         let opt = v.get("Boot0002").unwrap().unwrap();
-        assert_eq!(load_option::description(&opt).as_deref(), Some("NoFlash installer"));
+        assert_eq!(load_option::description(&opt).as_deref(), Some(DESC));
+        assert!(v.get("BootNext").unwrap().is_none());
+        set_boot_next_with(&v, &e2).unwrap();
+        assert_eq!(v.get("BootNext").unwrap().unwrap(), vec![3, 0]);
+        // Changing it later to the other NoFlash entry.
+        set_boot_next_with(&v, &e).unwrap();
         assert_eq!(v.get("BootNext").unwrap().unwrap(), vec![2, 0]);
         // BootOrder untouched: boot-once only.
         assert_eq!(v.get("BootOrder").unwrap().unwrap(), vec![0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn boot_next_refuses_foreign_or_missing_entries() {
+        let v = vars_with_existing();
+        let foreign = BootEntry { id: 0, description: "NoFlash: x".into(), loader_path: DEFAULT_LOADER.into() };
+        assert!(set_boot_next_with(&v, &foreign).is_err());
+        let not_ours = BootEntry { id: 0, description: "Windows Boot Manager".into(), loader_path: DEFAULT_LOADER.into() };
+        assert!(set_boot_next_with(&v, &not_ours).is_err());
+        let missing = BootEntry { id: 9, description: DESC.into(), loader_path: DEFAULT_LOADER.into() };
+        assert!(set_boot_next_with(&v, &missing).is_err());
+        assert!(v.get("BootNext").unwrap().is_none());
     }
 
     #[test]
@@ -214,12 +261,12 @@ mod tests {
         let v = vars_with_existing();
         let before = v.0.lock().unwrap().clone();
         let dry = DryRunVars::new(&v);
-        let e = boot_once_with(&dry, &partition(ExecutionMode::DryRun), "NoFlash installer").unwrap();
+        let e = add_entry_with(&dry, &partition(ExecutionMode::DryRun), DESC, &[]).unwrap();
         assert_eq!(e.id, 2);
         assert_eq!(*v.0.lock().unwrap(), before);
         let writes = dry.writes.lock().unwrap();
-        assert_eq!(writes.len(), 2);
-        assert!(matches!(&writes[1], PlannedWrite::Set { name, .. } if name == "BootNext"));
+        assert_eq!(writes.len(), 1);
+        assert!(matches!(&writes[0], PlannedWrite::Set { name, .. } if name == "Boot0002"));
     }
 
     #[test]
@@ -228,7 +275,10 @@ mod tests {
         let before = v.0.lock().unwrap().clone();
         let m = UefiBootManager::with_vars(v.clone(), std::env::temp_dir().join("noflash-unused.txt"));
         // Partition prepared in dry run, even if the caller says Real.
-        m.boot_once(&partition(ExecutionMode::DryRun), "NoFlash installer", ExecutionMode::Real).unwrap();
+        let a = m.add_entry(&partition(ExecutionMode::DryRun), DESC, ExecutionMode::Real).unwrap();
+        let b = m.add_entry(&partition(ExecutionMode::DryRun), "NoFlash: fedora", ExecutionMode::Real).unwrap();
+        assert_ne!(a.id, b.id);
+        m.set_boot_next(&b, ExecutionMode::DryRun).unwrap();
         let entry = BootEntry { id: 0, description: "x".into(), loader_path: DEFAULT_LOADER.into() };
         let _ = m.remove_entry(&entry, ExecutionMode::DryRun);
         assert_eq!(*v.0.lock().unwrap(), before);
@@ -237,7 +287,8 @@ mod tests {
     #[test]
     fn remove_deletes_own_entry_and_boot_next() {
         let v = vars_with_existing();
-        let e = boot_once_with(&v, &partition(ExecutionMode::Real), "NoFlash installer").unwrap();
+        let e = add_entry_with(&v, &partition(ExecutionMode::Real), DESC, &[]).unwrap();
+        set_boot_next_with(&v, &e).unwrap();
         remove_with(&v, &e).unwrap();
         assert!(v.get("Boot0002").unwrap().is_none());
         assert!(v.get("BootNext").unwrap().is_none());
@@ -247,7 +298,7 @@ mod tests {
     #[test]
     fn remove_refuses_foreign_entry() {
         let v = vars_with_existing();
-        let foreign = BootEntry { id: 0, description: "NoFlash installer".into(), loader_path: DEFAULT_LOADER.into() };
+        let foreign = BootEntry { id: 0, description: "NoFlash: installer".into(), loader_path: DEFAULT_LOADER.into() };
         assert!(remove_with(&v, &foreign).is_err());
         assert!(v.get("Boot0000").unwrap().is_some());
     }

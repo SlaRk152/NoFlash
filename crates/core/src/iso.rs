@@ -28,12 +28,14 @@ pub struct IsoImage {
 pub trait IsoExtractor: Send + Sync {
     fn inspect(&self, path: &Path) -> Result<IsoImage>;
 
-    /// Copies every file of the image into `target_root` (the new partition).
+    /// Copies every file of the image into `target_root` (the new partition, labelled
+    /// `target_label`) and points the boot loader configs at that label.
     /// In `DryRun` it reads the image and reports progress but writes nothing.
     fn extract(
         &self,
         iso: &IsoImage,
         target_root: &Path,
+        target_label: &str,
         mode: ExecutionMode,
         progress: &dyn ProgressSink,
         cancel: &CancelToken,

@@ -1,11 +1,11 @@
 //! The order of the install steps. Generic over the traits, so it is the same
 //! in dry-run tests and in the real application.
 
-use crate::boot::{BootEntry, BootManager, BootMenuGuard};
-use crate::disk::{DiskManager, InstallPlan, PreparedPartition};
+use crate::boot::{entry_description, BootEntry, BootManager, BootMenuGuard};
+use crate::disk::{DiskManager, InstallPlan, PreparedPartition, MAX_SLOTS};
 use crate::iso::IsoExtractor;
 use crate::progress::{CancelToken, ProgressEvent, ProgressSink, Stage};
-use crate::Result;
+use crate::{ExecutionMode, Result};
 
 pub struct Services<'a> {
     pub disk: &'a dyn DiskManager,
@@ -14,21 +14,36 @@ pub struct Services<'a> {
     pub boot_guard: &'a dyn BootMenuGuard,
 }
 
+/// One finished slot: its partition and its boot entry.
 #[derive(Debug, Clone)]
-pub struct InstallOutcome {
+pub struct InstalledSlot {
+    pub name: String,
     pub partition: PreparedPartition,
     pub boot_entry: BootEntry,
 }
 
-/// Runs a plan the user has confirmed: prepare the partition, copy the ISO, set boot-once.
+#[derive(Debug, Clone)]
+pub struct InstallOutcome {
+    /// In plan order.
+    pub slots: Vec<InstalledSlot>,
+    /// Index into `slots` of the entry `BootNext` points at.
+    pub boot_next: usize,
+}
+
+/// Runs a plan the user has confirmed: prepare one partition per image, copy the
+/// images, add one boot entry each and set boot-once to the chosen one.
 ///
-/// If a step fails after the partition exists, the partition is removed again.
+/// If a step fails, everything created in this run is removed again: entries first,
+/// then partitions, last created first, so the space flows back to the system volume.
 pub fn run_install(
     services: &Services<'_>,
     plan: &InstallPlan,
     progress: &dyn ProgressSink,
     cancel: &CancelToken,
 ) -> Result<InstallOutcome> {
+    if plan.slots.is_empty() || plan.slots.len() > MAX_SLOTS || plan.boot_first >= plan.slots.len() {
+        return Err(crate::Error::Unsupported(format!("an install takes 1 to {MAX_SLOTS} images")));
+    }
     progress.report(ProgressEvent::new(Stage::CheckingSystem));
     if !services.boot.is_uefi()? {
         return Err(crate::Error::NotUefi);
@@ -39,33 +54,94 @@ pub fn run_install(
     // may drop later can be restored. In a dry run a failed read (no admin rights) is fine.
     match services.boot_guard.snapshot() {
         Ok(snapshot) => services.boot_guard.save_snapshot(&snapshot, plan.mode)?,
-        Err(err) if plan.mode == crate::ExecutionMode::Real => return Err(err),
+        Err(err) if plan.mode == ExecutionMode::Real => return Err(err),
         Err(_) => {}
     }
 
-    let partition = services.disk.prepare(plan, progress, cancel)?;
+    let mut partitions: Vec<PreparedPartition> = Vec::new();
+    let mut entries: Vec<BootEntry> = Vec::new();
 
-    let finish = || -> Result<BootEntry> {
-        cancel.check()?;
-        services.iso.extract(&plan.iso, &partition.mount_path, partition.mode, progress, cancel)?;
+    let result = (|| -> Result<()> {
+        let count = plan.slots.len();
+        for i in 0..count {
+            cancel.check()?;
+            partitions.push(services.disk.prepare(plan, i, progress, cancel)?);
+        }
+        for (i, (slot, partition)) in plan.slots.iter().zip(&partitions).enumerate() {
+            cancel.check()?;
+            if count > 1 {
+                progress.report(
+                    ProgressEvent::new(Stage::Extracting)
+                        .with_message(format!("Copying image {} of {count}: {}", i + 1, slot.name)),
+                );
+            }
+            services.iso.extract(&slot.iso, &partition.mount_path, &slot.label, partition.mode, progress, cancel)?;
+        }
         cancel.check()?;
         progress.report(ProgressEvent::new(Stage::ConfiguringBoot));
         if plan.suspend_bitlocker {
             services.disk.suspend_bitlocker_once(plan.mode)?;
             cancel.check()?;
         }
-        services.boot.boot_once(&partition, "NoFlash installer", plan.mode)
-    };
+        for (slot, partition) in plan.slots.iter().zip(&partitions) {
+            entries.push(services.boot.add_entry(partition, &entry_description(&slot.name), plan.mode)?);
+        }
+        services.boot.set_boot_next(&entries[plan.boot_first], plan.mode)
+    })();
 
-    match finish() {
-        Ok(boot_entry) => {
+    match result {
+        Ok(()) => {
             progress.report(ProgressEvent::new(Stage::Done));
-            Ok(InstallOutcome { partition, boot_entry })
+            let slots = plan
+                .slots
+                .iter()
+                .zip(partitions)
+                .zip(entries)
+                .map(|((s, partition), boot_entry)| InstalledSlot { name: s.name.clone(), partition, boot_entry })
+                .collect();
+            Ok(InstallOutcome { slots, boot_next: plan.boot_first })
         }
         Err(err) => {
             // Best effort rollback; the original error is what the user needs to see.
-            let _ = services.disk.remove(&partition, plan.mode);
+            for entry in entries.iter().rev() {
+                let _ = services.boot.remove_entry(entry, plan.mode);
+            }
+            for partition in partitions.iter().rev() {
+                let _ = services.disk.remove(partition, plan.mode);
+            }
             Err(err)
         }
     }
+}
+
+/// What [`remove_installed`] managed to do.
+#[derive(Debug)]
+pub struct RemoveReport {
+    /// Indexes (into the given slice) of slots fully removed.
+    pub removed: Vec<usize>,
+    /// The error that stopped the removal, if any. Slots not in `removed` are still there.
+    pub error: Option<crate::Error>,
+}
+
+/// Removes the boot entries and partitions of installed slots. Each slot's entry goes
+/// before its partition, so the firmware never points at a missing partition. Slots go
+/// from the end of the disk towards the system volume, so every freed gap lies next to
+/// the volume that grows into it. Stops at the first error.
+pub fn remove_installed(
+    boot: &dyn BootManager,
+    disk: &dyn DiskManager,
+    slots: &[InstalledSlot],
+    mode: ExecutionMode,
+) -> RemoveReport {
+    let mut order: Vec<usize> = (0..slots.len()).collect();
+    order.sort_by_key(|&i| (slots[i].partition.disk_number, std::cmp::Reverse(slots[i].partition.offset_bytes)));
+    let mut removed = Vec::new();
+    for i in order {
+        let step = boot.remove_entry(&slots[i].boot_entry, mode).and_then(|()| disk.remove(&slots[i].partition, mode));
+        match step {
+            Ok(()) => removed.push(i),
+            Err(error) => return RemoveReport { removed, error: Some(error) },
+        }
+    }
+    RemoveReport { removed, error: None }
 }
