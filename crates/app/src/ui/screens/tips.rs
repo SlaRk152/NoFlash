@@ -10,13 +10,13 @@ fn tip<'a>(app: &App, id: &'static str, title: &'a str, lines: &[&'a str]) -> El
     let open = app.open_tips.contains(&id);
     let header = button(
         row![
-            text("?").size(14).color(theme::ACCENT),
-            text(title).size(14).color(theme::ACCENT),
-            text(if open { "hide" } else { "show" }).size(12).color(theme::MUTED),
+            text("?").size(14).color(theme::accent_text()),
+            text(title).size(14).color(theme::accent_text()),
+            text(if open { "hide" } else { "show" }).size(12).color(theme::muted()),
         ]
         .spacing(8),
     )
-    .style(button::text)
+    .style(theme::ghost)
     .padding([4, 6])
     .on_press(Message::ToggleTip(id));
     let mut col = column![header].spacing(6);

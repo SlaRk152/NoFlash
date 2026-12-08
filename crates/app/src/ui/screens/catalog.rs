@@ -26,7 +26,7 @@ const CATEGORIES: [Category; 4] = [
         blurb: "Rolling releases with the newest software. Some may need Secure Boot off.",
         keys: &["arch", "omarchy", "cachyos", "endeavour", "manjaro"],
     },
-    Category { title: "Gaming", blurb: "Ready for games out of the box.", keys: &["bazzite"] },
+    Category { title: "Gaming", blurb: "Ready for games out of the box.", keys: &["bazzite", "nobara", "garuda"] },
     Category { title: "Other", blurb: "Everything else.", keys: &[] },
 ];
 
@@ -69,19 +69,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
 fn body(app: &App) -> Element<'_, Message> {
     match &app.catalog {
-        Loadable::Loading => text("Loading the list...").color(theme::MUTED).into(),
+        Loadable::Loading => text("Loading the list...").color(theme::muted()).into(),
         Loadable::Failed(e) => column![
             widgets::notice::<Message>(
                 if e.not_available { "The list is not available yet" } else { "Could not load the list" },
                 e.message.clone(),
-                if e.not_available { theme::WARN } else { theme::BAD },
+                if e.not_available { theme::warn() } else { theme::bad() },
             ),
-            button("Try again").style(button::secondary).on_press(Message::RetryCatalog),
+            button("Try again").style(theme::secondary).padding([8, 16]).on_press(Message::RetryCatalog),
         ]
         .spacing(10)
         .into(),
         Loadable::Ready(releases) if releases.is_empty() => {
-            text("No distributions are listed yet. Use your own ISO above.").color(theme::MUTED).into()
+            text("No distributions are listed yet. Use your own ISO above.").color(theme::muted()).into()
         }
         Loadable::Ready(releases) => {
             let mut groups = column![].spacing(10);
@@ -117,15 +117,16 @@ fn release_row<'a>(app: &App, index: usize, r: &'a DistroRelease) -> Element<'a,
     container(
         row![
             column![
-                text(format!("{}  {}", r.name, r.version)).size(15),
-                text(&r.summary).size(13).color(theme::MUTED),
+                text(format!("{}  {}", r.name, r.version)).size(15).font(theme::semibold()),
+                text(&r.summary).size(13).color(theme::muted()),
             ]
             .spacing(2)
             .width(Fill),
-            text(size).size(13).color(theme::MUTED),
+            text(size).size(13).color(theme::muted()),
             Space::new().width(6),
             button(text("Download").size(14))
-                .padding([6, 14])
+                .style(theme::primary)
+                .padding([6, 16])
                 .on_press_maybe((!app.inspecting).then_some(Message::Download(index))),
         ]
         .spacing(10)

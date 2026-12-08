@@ -8,11 +8,11 @@ use crate::ui::{theme, widgets, App, Message, Screen};
 
 fn style_of(status: Status) -> (&'static str, Color) {
     match status {
-        Status::Pass => ("Pass", theme::GOOD),
-        Status::Warn => ("Warning", theme::WARN),
-        Status::Fail => ("Blocked", theme::BAD),
-        Status::Unknown => ("Unknown", theme::NEUTRAL),
-        Status::NotAvailable => ("Not available yet", theme::NEUTRAL),
+        Status::Pass => ("Pass", theme::good()),
+        Status::Warn => ("Warning", theme::warn()),
+        Status::Fail => ("Blocked", theme::bad()),
+        Status::Unknown => ("Unknown", theme::neutral()),
+        Status::NotAvailable => ("Not available yet", theme::neutral()),
     }
 }
 
@@ -25,7 +25,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let ready = match &app.checks {
         None => {
-            list = list.push(text("Checking...").color(theme::MUTED));
+            list = list.push(text("Checking...").color(theme::muted()));
             false
         }
         Some(items) => {
@@ -35,7 +35,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     container(
                         row![
                             container(Space::new()).width(8).height(8).style(theme::fill(color, 4.0)),
-                            column![text(item.title).size(16), text(&item.detail).size(14).color(theme::MUTED)]
+                            column![text(item.title).size(16).font(theme::semibold()), text(&item.detail).size(14).color(theme::muted())]
                                 .spacing(3)
                                 .width(Fill),
                             widgets::badge(label, color),
@@ -55,20 +55,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let mut page = column![widgets::card(list)].spacing(16);
     if let Some(iso) = &app.iso {
         page = page.push(
-            text(format!("Image: {}", iso.path.display())).size(13).color(theme::MUTED),
+            text(format!("Image: {}", iso.path.display())).size(13).color(theme::muted()),
         );
     }
     if blocked {
         page = page.push(widgets::notice::<Message>(
             "Something blocks the install",
             "Fix the items marked Blocked, then run the check again, or go back and choose another image.",
-            theme::BAD,
+            theme::bad(),
         ));
     }
     page.push(
         row![
-            button("Back").style(button::secondary).on_press(Message::Go(Screen::Source)),
-            button("Check again").style(button::secondary).on_press_maybe(ready.then_some(Message::RerunChecks)),
+            button("Back").style(theme::secondary).padding([8, 16]).on_press(Message::Go(Screen::Source)),
+            button("Check again").style(theme::secondary).padding([8, 16]).on_press_maybe(ready.then_some(Message::RerunChecks)),
             Space::new().width(Fill),
             button("Continue").padding([8, 22]).on_press_maybe((ready && !blocked).then_some(Message::Go(Screen::Review))),
         ]

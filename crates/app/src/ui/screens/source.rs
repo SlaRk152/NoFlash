@@ -20,6 +20,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let can_use = !app.inspecting && !app.path_input.trim().is_empty();
     let mut input = text_input("C:\\Users\\you\\Downloads\\linux.iso", &app.path_input)
         .on_input(Message::PathChanged)
+        .style(theme::input)
         .padding(10);
     if !app.inspecting {
         input = input.on_submit(Message::UsePath);
@@ -29,9 +30,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
             widgets::heading("Use your own ISO image", "Pick a file you already have. Linux images work best; Windows images are accepted but only as input."),
             row![
                 input.width(Fill),
-                button("Browse...").style(button::secondary).padding([10, 16]).on_press_maybe((!app.inspecting).then_some(Message::Browse)),
+                button("Browse...").style(theme::secondary).padding([8, 16]).padding([10, 16]).on_press_maybe((!app.inspecting).then_some(Message::Browse)),
                 button(if app.inspecting { "Reading..." } else { "Use this ISO" })
-                    .padding([10, 16])
+                    .style(theme::primary)
+                    .padding([10, 18])
                     .on_press_maybe(can_use.then_some(Message::UsePath)),
             ]
             .spacing(10)
@@ -45,7 +47,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         page = page.push(widgets::notice::<Message>(
             if err.not_available { "Not available yet" } else { "That did not work" },
             err.message.clone(),
-            if err.not_available { theme::WARN } else { theme::BAD },
+            if err.not_available { theme::warn() } else { theme::bad() },
         ));
     }
 

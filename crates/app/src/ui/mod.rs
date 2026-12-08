@@ -29,7 +29,10 @@ use worker::{Job, JobEvent, JobOutput};
 pub fn run(services: AppServices) -> iced::Result {
     iced::application(move || App::new(services.clone().into()), App::update, App::view)
         .title("NoFlash")
-        .theme(|_: &App| -> Theme { theme::app_theme() })
+        .font(theme::FONT_REGULAR)
+        .font(theme::FONT_SEMIBOLD)
+        .default_font(theme::DEFAULT_FONT)
+        .theme(|app: &App| -> Theme { theme::iced_theme(app.theme_kind) })
         .window_size((980.0, 720.0))
         .run()
 }
@@ -105,6 +108,8 @@ pub(crate) struct App {
     services: Services,
     screen: Screen,
 
+    theme_kind: theme::ThemeKind,
+
     // Source
     catalog: Loadable<Vec<DistroRelease>>,
     path_input: String,
@@ -168,12 +173,16 @@ pub(crate) enum Message {
     ToggleRestoreConfirm(bool),
     RunRestore,
     Restored(Result<Vec<MissingEntry>, AppError>),
+    SetTheme(theme::ThemeKind),
 }
 
 impl App {
     fn new(services: Services) -> (Self, Task<Message>) {
+        let saved_theme = theme::load_saved();
+        theme::set(saved_theme);
         let app = Self {
             services,
+            theme_kind: saved_theme,
             screen: Screen::Source,
             catalog: Loadable::Loading,
             path_input: String::new(),
@@ -417,6 +426,11 @@ impl App {
                     return self.check_boot_menu();
                 }
             }
+            Message::SetTheme(kind) => {
+                self.theme_kind = kind;
+                theme::set(kind);
+                theme::save(kind);
+            }
             Message::StartOver => {
                 self.iso = None;
                 self.checks = None;
@@ -450,12 +464,33 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let mut header = row![text("NoFlash").size(26), Space::new().width(Fill)].spacing(12).align_y(Center);
+        theme::set(self.theme_kind);
+        let logo = container(text("N").size(20).font(theme::semibold()).color(theme::on_accent()))
+            .center_x(36)
+            .center_y(36)
+            .style(theme::fill(theme::accent(), 10.0));
+        let mut header = row![
+            logo,
+            text("NoFlash").size(theme::T_TITLE).font(theme::semibold()),
+            Space::new().width(Fill)
+        ]
+        .spacing(theme::S3)
+        .align_y(Center);
         if self.services.mode == ExecutionMode::DryRun {
-            header = header.push(widgets::badge("Dry run: nothing on your disk will change", theme::WARN));
+            header = header.push(widgets::badge("Dry run: nothing on your disk will change", theme::warn()));
         }
+        let mut switcher = row![].spacing(theme::S1).align_y(Center);
+        for kind in theme::ThemeKind::ALL {
+            switcher = switcher.push(
+                button(text(kind.name()).size(12))
+                    .padding([4, 10])
+                    .style(theme::pill(kind == self.theme_kind))
+                    .on_press(Message::SetTheme(kind)),
+            );
+        }
+        header = header.push(switcher);
         if self.screen != Screen::Progress && self.screen != Screen::Cleanup {
-            header = header.push(button(text("Clean up").size(14)).style(button::text).on_press(Message::OpenCleanup));
+            header = header.push(button(text("Clean up").size(14)).padding([6, 12]).style(theme::ghost).on_press(Message::OpenCleanup));
         }
 
         let body = match self.screen {
@@ -472,8 +507,8 @@ impl App {
             container(widgets::step_indicator(self.screen.step())).center_x(Fill),
             scrollable(container(body).padding([0, 6])).height(Fill),
         ]
-        .spacing(18)
-        .padding(24);
+        .spacing(theme::S4 + 2.0)
+        .padding(theme::S5);
         container(page).width(Fill).height(Fill).into()
     }
 }

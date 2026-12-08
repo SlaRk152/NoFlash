@@ -10,7 +10,7 @@ use crate::ui::widgets::{self, Segment};
 use crate::ui::{theme, App, Loadable, Message, Screen};
 
 pub fn view(app: &App) -> Element<'_, Message> {
-    let back = button("Back").style(button::secondary).on_press(Message::Go(Screen::Check));
+    let back = button("Back").style(theme::secondary).padding([8, 16]).on_press(Message::Go(Screen::Check));
     match &app.plan {
         Loadable::Loading => column![
             widgets::card(column![
@@ -28,7 +28,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 } else {
                     e.message.clone()
                 },
-                if e.not_available { theme::WARN } else { theme::BAD },
+                if e.not_available { theme::warn() } else { theme::bad() },
             ),
             row![back],
         ]
@@ -48,16 +48,16 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
     let before = widgets::partition_bar(
         "Before",
         &[
-            Segment { label: format!("{drive} used"), bytes: used, color: theme::ACCENT },
-            Segment { label: format!("{drive} free"), bytes: v.free_bytes, color: theme::NEUTRAL },
+            Segment { label: format!("{drive} used"), bytes: used, color: theme::accent() },
+            Segment { label: format!("{drive} free"), bytes: v.free_bytes, color: theme::neutral() },
         ],
     );
     let after = widgets::partition_bar(
         "After",
         &[
-            Segment { label: format!("{drive} used"), bytes: used, color: theme::ACCENT },
-            Segment { label: format!("{drive} free"), bytes: v.free_bytes - new, color: theme::NEUTRAL },
-            Segment { label: format!("{} (new)", plan.label), bytes: new, color: theme::GOOD },
+            Segment { label: format!("{drive} used"), bytes: used, color: theme::accent() },
+            Segment { label: format!("{drive} free"), bytes: v.free_bytes - new, color: theme::neutral() },
+            Segment { label: format!("{} (new)", plan.label), bytes: new, color: theme::good() },
         ],
     );
 
@@ -82,7 +82,7 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
         format!("Copy the contents of {iso_name} onto that partition."),
         "Add a one-time UEFI boot entry and tell the firmware to use it for the next restart only.".to_string(),
     ];
-    let mut change_list = column![text("Exactly what will change").size(16)].spacing(6);
+    let mut change_list = column![text("Exactly what will change").size(16).font(theme::semibold())].spacing(6);
     for (i, c) in changes.into_iter().enumerate() {
         change_list = change_list.push(text(format!("{}.  {c}", i + 1)).size(14));
     }
@@ -99,7 +99,7 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
         widgets::card(change_list),
         widgets::card(
             column![
-                text("What stays the same").size(16),
+                text("What stays the same").size(16).font(theme::semibold()),
                 text("The next restart starts the installer once. After that, the computer starts Windows as usual: Windows stays the default and your files are not touched. You can undo everything with Clean up.").size(14),
             ]
             .spacing(6)
@@ -107,7 +107,7 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
         widgets::notice::<Message>(
             "Good to know before you start",
             "Adding a boot entry can make some firmware reorder or drop other boot entries. This has happened on real PCs: an existing Linux entry (Omarchy with Limine) disappeared after an install.\n\nNoFlash saves your boot menu before it changes anything and can restore dropped entries from Clean up. If other Linux systems are installed, please make a backup first.\n\nSome distributions (Arch, Omarchy) may also need Secure Boot turned off in the firmware settings.",
-            theme::WARN,
+            theme::warn(),
         ),
         super::tips::review_tips(app),
     ]
@@ -117,7 +117,7 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
         page = page.push(widgets::notice::<Message>(
             "Dry run",
             "Nothing on your disk will change. NoFlash will only walk through the steps.",
-            theme::WARN,
+            theme::warn(),
         ));
     }
 
@@ -127,7 +127,7 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
             row![
                 back,
                 Space::new().width(Fill),
-                button(start_label).padding([8, 22]).on_press_maybe(app.confirmed.then_some(Message::StartInstall)),
+                button(start_label).style(theme::primary).padding([10, 26]).on_press_maybe(app.confirmed.then_some(Message::StartInstall)),
             ]
             .spacing(10),
         )

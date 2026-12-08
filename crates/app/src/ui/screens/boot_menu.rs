@@ -34,9 +34,9 @@ pub fn banner(app: &App) -> Option<Element<'_, Message>> {
                     "NoFlash saved your boot menu earlier and these are gone now: {}. You can put them back in Clean up.",
                     names.join(", ")
                 ),
-                theme::WARN,
+                theme::warn(),
             ),
-            row![button("Review and restore").style(button::secondary).on_press(Message::OpenCleanup)],
+            row![button("Review and restore").style(theme::secondary).padding([8, 16]).on_press(Message::OpenCleanup)],
         ]
         .spacing(8)
         .into(),
@@ -55,31 +55,31 @@ pub fn card(app: &App) -> Element<'_, Message> {
     if let RestoreState::Finished(result) = &app.restore {
         col = col.push(match result {
             Ok(list) if list.is_empty() => {
-                widgets::notice::<Message>("Nothing to restore", "All saved entries are present.", theme::GOOD)
+                widgets::notice::<Message>("Nothing to restore", "All saved entries are present.", theme::good())
             }
             Ok(list) => {
                 let names: Vec<String> = list.iter().map(|e| e.description.clone()).collect();
                 widgets::notice::<Message>(
                     if dry { "Dry run: would restore" } else { "Boot entries restored" },
                     names.join(", "),
-                    theme::GOOD,
+                    theme::good(),
                 )
             }
             Err(e) => widgets::notice::<Message>(
                 if e.not_available { "Not available yet" } else { "Restoring failed" },
                 e.message.clone(),
-                if e.not_available { theme::WARN } else { theme::BAD },
+                if e.not_available { theme::warn() } else { theme::bad() },
             ),
         });
     }
 
     match &app.boot_menu {
-        BootMenuState::Checking => col = col.push(text("Checking the boot menu...").color(theme::MUTED)),
+        BootMenuState::Checking => col = col.push(text("Checking the boot menu...").color(theme::muted())),
         BootMenuState::Failed(e) => {
-            col = col.push(widgets::notice::<Message>("Could not check the boot menu", e.message.clone(), theme::WARN));
+            col = col.push(widgets::notice::<Message>("Could not check the boot menu", e.message.clone(), theme::warn()));
         }
         BootMenuState::Checked(list) if list.is_empty() => {
-            col = col.push(text("No saved boot entries are missing. Nothing to restore.").size(14).color(theme::MUTED));
+            col = col.push(text("No saved boot entries are missing. Nothing to restore.").size(14).color(theme::muted()));
         }
         BootMenuState::Checked(list) => {
             let working = matches!(app.restore, RestoreState::Working);

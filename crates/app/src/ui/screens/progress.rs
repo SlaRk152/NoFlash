@@ -18,11 +18,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let mut stages = column![].spacing(10);
     for (i, stage) in r.stages.iter().enumerate() {
         let (color, label_color) = if current == Some(Stage::Done) || i < current_idx {
-            (theme::GOOD, theme::MUTED)
+            (theme::good(), theme::muted())
         } else if i == current_idx {
-            (theme::ACCENT, iced::Color::WHITE)
+            (theme::accent(), theme::ink())
         } else {
-            (theme::BORDER, theme::MUTED)
+            (theme::border(), theme::muted())
         };
         stages = stages.push(
             row![
@@ -39,7 +39,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         match e.total {
             Some(total) if total > 0 => {
                 bar = bar
-                    .push(progress_bar(0.0..=1.0, (e.done as f32 / total as f32).clamp(0.0, 1.0)))
+                    .push(progress_bar(0.0..=1.0, (e.done as f32 / total as f32).clamp(0.0, 1.0)).girth(10).style(theme::progress))
                     .push(
                         text(format!(
                             "{} of {}  ({:.0}%)",
@@ -48,31 +48,31 @@ pub fn view(app: &App) -> Element<'_, Message> {
                             e.done as f64 / total as f64 * 100.0
                         ))
                         .size(13)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                     );
             }
             _ => {
-                bar = bar.push(text("Working...").size(13).color(theme::MUTED));
+                bar = bar.push(text("Working...").size(13).color(theme::muted()));
             }
         }
         if let Some(m) = &e.message {
-            bar = bar.push(text(m).size(13).color(theme::MUTED));
+            bar = bar.push(text(m).size(13).color(theme::muted()));
         }
     } else {
-        bar = bar.push(text("Starting...").size(13).color(theme::MUTED));
+        bar = bar.push(text("Starting...").size(13).color(theme::muted()));
     }
 
     let cancel_label = if r.cancelling { "Cancelling..." } else { "Cancel" };
     column![
         widgets::card(
             column![
-                text(&r.title).size(22),
+                text(&r.title).size(theme::T_H1).font(theme::semibold()),
                 stages,
                 bar,
                 row![
                     Space::new().width(Fill),
                     button(cancel_label)
-                        .style(button::danger)
+                        .style(theme::danger).padding([8, 18])
                         .on_press_maybe((!r.cancelling).then_some(Message::CancelJob)),
                 ],
             ]
@@ -80,7 +80,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         ),
         text("Please keep this window open. Cancelling stops at the next safe point and undoes what was started.")
             .size(13)
-            .color(theme::MUTED),
+            .color(theme::muted()),
     ]
     .spacing(14)
     .into()

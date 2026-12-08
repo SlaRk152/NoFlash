@@ -8,7 +8,7 @@ use crate::ui::util::format_bytes;
 use crate::ui::{theme, widgets, App, CleanupState, Message};
 
 pub fn view(app: &App) -> Element<'_, Message> {
-    let back = button("Back").style(button::secondary).on_press(Message::Go(app.cleanup_return));
+    let back = button("Back").style(theme::secondary).padding([8, 16]).on_press(Message::Go(app.cleanup_return));
     let dry = app.services.mode == ExecutionMode::DryRun;
 
     let mut page = column![].spacing(16);
@@ -21,13 +21,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 } else {
                     "The one-time boot entry and the NOFLASH partition were removed. You can extend C: again in Disk Management."
                 },
-                theme::GOOD,
+                theme::good(),
             ));
             page = page.push(row![back]);
         }
         (None, state) => {
             if let CleanupState::Finished(Err(e)) = state {
-                page = page.push(widgets::notice::<Message>("Clean up failed", e.message.clone(), theme::BAD));
+                page = page.push(widgets::notice::<Message>("Clean up failed", e.message.clone(), theme::bad()));
             }
             page = page.push(widgets::card(
                 column![
@@ -44,7 +44,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 page = page.push(widgets::notice::<Message>(
                     if e.not_available { "Not available yet" } else { "Clean up failed" },
                     e.message.clone(),
-                    if e.not_available { theme::WARN } else { theme::BAD },
+                    if e.not_available { theme::warn() } else { theme::bad() },
                 ));
             }
             page = page.push(widgets::card(
@@ -69,7 +69,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 row![
                     back,
                     button(if working { "Removing..." } else { "Remove" })
-                        .style(button::danger)
+                        .style(theme::danger).padding([8, 18])
                         .on_press_maybe((app.cleanup_confirmed && !working).then_some(Message::RunCleanup)),
                 ]
                 .spacing(10),

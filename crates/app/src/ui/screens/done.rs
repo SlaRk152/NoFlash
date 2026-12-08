@@ -22,10 +22,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 )
             };
             column![
-                widgets::card(column![text(title).size(24).color(theme::GOOD), text(body).size(15)].spacing(10)),
+                widgets::card(column![text(title).size(24).font(theme::semibold()).color(theme::good()), text(body).size(15)].spacing(10)),
                 row![
-                    button("Start over").style(button::secondary).on_press(Message::StartOver),
-                    button("Undo and clean up").style(button::secondary).on_press(Message::OpenCleanup),
+                    button("Start over").style(theme::secondary).padding([8, 16]).on_press(Message::StartOver),
+                    button("Undo and clean up").style(theme::secondary).padding([8, 16]).on_press(Message::OpenCleanup),
                 ]
                 .spacing(10),
                 super::tips::done_tips(app),
@@ -34,7 +34,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .into()
         }
         Some(DoneState::Failed { error, back }) => {
-            let color = if error.cancelled || error.not_available { theme::WARN } else { theme::BAD };
+            let color = if error.cancelled || error.not_available { theme::warn() } else { theme::bad() };
             let title = if error.cancelled {
                 "Cancelled"
             } else if error.not_available {
@@ -44,11 +44,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
             };
             column![
                 widgets::notice::<Message>(title, error.message.clone(), color),
-                text("NoFlash undoes what it started when a step fails.").size(13).color(theme::MUTED),
+                text("NoFlash undoes what it started when a step fails.").size(13).color(theme::muted()),
                 row![
                     button("Back to the plan").on_press(Message::Go(*back)),
-                    button("Start over").style(button::secondary).on_press(Message::StartOver),
-                    button("Clean up").style(button::secondary).on_press(Message::OpenCleanup),
+                    button("Start over").style(theme::secondary).padding([8, 16]).on_press(Message::StartOver),
+                    button("Clean up").style(theme::secondary).padding([8, 16]).on_press(Message::OpenCleanup),
                 ]
                 .spacing(10),
             ]
