@@ -49,6 +49,15 @@
 //! (-CHECKSUM file). Pinned checksums copied from the vendor's official pages: Zorin OS
 //! (https://help.zorin.com/docs/getting-started/check-the-integrity-of-your-copy-of-zorin-os/)
 //! and elementary OS (https://elementary.io/docs/installation).
+//!
+//! Added 2026-12-09 (gaming), both without a signature (HTTPS to the official host plus the
+//! vendor's checksum file next to the image): Nobara (https://nobaraproject.org/download-nobara/
+//! links the Desktop ISO and its .sha256sum on nobara-images.nobaraproject.org; no GPG info
+//! is published there) and Garuda Dr460nized Gaming (the official ISO release announcement
+//! https://forum.garudalinux.org/t/iso-release-260115/47118 links
+//! iso.builds.garudalinux.org/iso/latest/garuda/dr460nized-gaming/latest.iso; the ISO
+//! directory has a .sha256 and no signature). ChimeraOS was left out: its last install media
+//! (2025-04-21) is a ~0.9 GB installer that downloads the system, so it is stale and not offline.
 
 use std::time::Duration;
 
@@ -85,6 +94,8 @@ fn specs() -> Vec<Spec> {
         Spec { build: manjaro_kde, refresh: None },
         Spec { build: pop_os, refresh: Some(Refresh { list_url: "https://api.pop-os.org/builds/26.04/generic?arch=amd64", apply: pop_refresh }) },
         Spec { build: bazzite_kde, refresh: None },
+        Spec { build: nobara_desktop, refresh: Some(Refresh { list_url: "https://nobaraproject.org/download-nobara/", apply: nobara_refresh }) },
+        Spec { build: garuda_gaming, refresh: Some(Refresh { list_url: "https://iso.builds.garudalinux.org/iso/latest/garuda/dr460nized-gaming/latest.iso.sha256", apply: garuda_refresh }) },
         Spec { build: opensuse_tumbleweed, refresh: None },
         Spec { build: zorin_core, refresh: None },
         Spec { build: kubuntu_lts, refresh: Some(Refresh { list_url: "https://cdimage.ubuntu.com/kubuntu/releases/26.04/release/SHA256SUMS", apply: kubuntu_refresh }) },
@@ -616,6 +627,99 @@ fn bazzite_kde() -> DistroRelease {
     }
 }
 
+// ---------------------------------------------------------------- Nobara
+
+fn nobara_release(file: &str, size: Option<u64>) -> Option<DistroRelease> {
+    // `file` looks like Nobara-44-Desktop-2026-12-04.iso.
+    if !file.ends_with(".iso") || !file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+        return None;
+    }
+    let (major, date) = file.strip_prefix("Nobara-")?.strip_suffix(".iso")?.split_once("-Desktop-")?;
+    let version = format!("{major} (build {date})");
+    let dir = "https://nobara-images.nobaraproject.org";
+    Some(DistroRelease {
+        id: "nobara-desktop".into(),
+        name: "Nobara (Desktop)".into(),
+        version,
+        arch: Arch::X86_64,
+        iso_url: format!("{dir}/{file}"),
+        iso_file_name: file.into(),
+        checksum: None,
+        unsigned_checksums_url: Some(format!("{dir}/{file}.sha256sum")),
+        signature: None,
+        size_bytes: size,
+        homepage: "https://nobaraproject.org".into(),
+        summary: "Fedora-based system tuned for gaming and streaming, with drivers and codecs included.".into(),
+    })
+}
+
+fn nobara_desktop() -> DistroRelease {
+    // Verified 2026-12-09: https://nobaraproject.org/download-nobara/ (Nobara 44 Desktop, build
+    // 2026-12-04; one image for AMD/Intel and NVIDIA). HEAD: 8310761472 bytes; the .sha256sum
+    // next to it lists this file name.
+    nobara_release("Nobara-44-Desktop-2026-12-04.iso", Some(8_310_761_472)).expect("valid pinned file name")
+}
+
+/// Newest `Nobara-<N>-Desktop-<YYYY-MM-DD>.iso` named on the download page.
+fn nobara_refresh(r: &mut DistroRelease, page: &str) -> Option<()> {
+    let best = page
+        .split(|c: char| c == '"' || c == '\'' || c == '<' || c == '>' || c == '/' || c.is_whitespace())
+        .filter_map(|t| {
+            let rest = t.strip_prefix("Nobara-")?.strip_suffix(".iso")?;
+            let (major, date) = rest.split_once("-Desktop-")?;
+            let key = (version_key(major)?, date.split('-').map(|p| p.parse::<u32>().ok()).collect::<Option<Vec<_>>>()?);
+            (key.1.len() == 3).then(|| (key, t.to_string()))
+        })
+        .max()?;
+    if best.1 != r.iso_file_name {
+        *r = nobara_release(&best.1, None)?;
+    }
+    Some(())
+}
+
+// ---------------------------------------------------------------- Garuda Linux
+
+fn garuda_release(date: &str) -> Option<DistroRelease> {
+    if date.len() != 6 || !date.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let dir = format!("https://iso.builds.garudalinux.org/iso/garuda/dr460nized-gaming/{date}");
+    let file = format!("garuda-dr460nized-gaming-linux-garuda-{date}.iso");
+    Some(DistroRelease {
+        id: "garuda-gaming".into(),
+        name: "Garuda Linux (Dr460nized Gaming)".into(),
+        version: date.into(),
+        arch: Arch::X86_64,
+        iso_url: format!("{dir}/{file}"),
+        unsigned_checksums_url: Some(format!("{dir}/{file}.sha256")),
+        iso_file_name: file,
+        checksum: None,
+        signature: None,
+        size_bytes: None,
+        homepage: "https://garudalinux.org".into(),
+        summary: "Arch-based KDE desktop with Steam, Lutris and a gaming kernel preinstalled.".into(),
+    })
+}
+
+fn garuda_gaming() -> DistroRelease {
+    // Verified 2026-12-09: the "latest" alias on iso.builds.garudalinux.org (linked from the
+    // official ISO release announcements) redirects to build 260819, 4979345408 bytes; the
+    // .sha256 next to it names this file.
+    let mut r = garuda_release("260819").expect("valid pinned build");
+    r.size_bytes = Some(4_979_345_408);
+    r
+}
+
+/// The `.sha256` of the "latest" alias names the current dated image.
+fn garuda_refresh(r: &mut DistroRelease, list: &str) -> Option<()> {
+    let (name, _) = crate::checksums::parse_checksum_list(list).into_iter().next()?;
+    let date = name.strip_prefix("garuda-dr460nized-gaming-linux-garuda-")?.strip_suffix(".iso")?;
+    if date != r.version {
+        *r = garuda_release(date)?;
+    }
+    Some(())
+}
+
 // ---------------------------------------------------------------- openSUSE Tumbleweed
 
 fn opensuse_tumbleweed() -> DistroRelease {
@@ -832,7 +936,7 @@ mod tests {
     #[test]
     fn ids_are_unique_and_names_nonempty() {
         let releases = all();
-        assert!(releases.len() >= 18);
+        assert!(releases.len() >= 20);
         let ids: HashSet<_> = releases.iter().map(|r| r.id.clone()).collect();
         assert_eq!(ids.len(), releases.len());
         for r in &releases {
@@ -944,6 +1048,21 @@ mod tests {
         assert!(r.iso_url.ends_with("/generic/12/pop-os_26.04_amd64_generic_12.iso"));
         assert!(r.unsigned_checksums_url.as_ref().unwrap().ends_with("/12/SHA256SUMS"));
         assert!(pop_refresh(&mut r, "{\"build\":\"../x\"}").is_none());
+
+        let mut r = nobara_desktop();
+        let page = "<a href=\"https://nobara-images.nobaraproject.org/Nobara-44-Desktop-2026-12-04.iso\">             <a href=\"https://x/Nobara-45-Desktop-2027-01-09.iso\"> <a href=\"https://x/Nobara-45-Steam-HTPC-2027-02-01.iso\">";
+        nobara_refresh(&mut r, page).unwrap();
+        assert_eq!(r.iso_url, "https://nobara-images.nobaraproject.org/Nobara-45-Desktop-2027-01-09.iso");
+        assert!(r.unsigned_checksums_url.as_ref().unwrap().ends_with("-09.iso.sha256sum"));
+        assert!(nobara_refresh(&mut r, "nothing").is_none());
+
+        let mut r = garuda_gaming();
+        garuda_refresh(&mut r, &format!("{h}  garuda-dr460nized-gaming-linux-garuda-270101.iso
+")).unwrap();
+        assert!(r.iso_url.ends_with("/270101/garuda-dr460nized-gaming-linux-garuda-270101.iso"));
+        assert!(garuda_refresh(&mut r, &format!("{h}  other.iso
+")).is_none());
+        assert!(garuda_release("../x").is_none());
 
         let mut r = kubuntu_lts();
         kubuntu_refresh(&mut r, &format!("{h} *kubuntu-26.04-desktop-amd64.iso\n{h} *kubuntu-26.04.2-desktop-amd64.iso\n")).unwrap();
