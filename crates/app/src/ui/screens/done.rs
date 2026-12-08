@@ -1,7 +1,9 @@
 //! Screen 5: result.
 
-use iced::widget::{button, column, row, text};
+use iced::widget::{button, column, radio, row, text, Space};
 use iced::Element;
+
+use crate::ui::util::format_bytes;
 use noflash_core::ExecutionMode;
 
 use crate::ui::{theme, widgets, App, DoneState, Message};
@@ -23,6 +25,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             };
             column![
                 widgets::card(column![text(title).size(24).font(theme::semibold()).color(theme::good()), text(body).size(15)].spacing(10)),
+                boot_choice(app),
                 row![
                     button("Start over").style(theme::secondary).padding([8, 16]).on_press(Message::StartOver),
                     button("Undo and clean up").style(theme::secondary).padding([8, 16]).on_press(Message::OpenCleanup),
@@ -57,4 +60,38 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
         None => button("Start over").on_press(Message::StartOver).into(),
     }
+}
+
+/// With several installed images: which one the next restart starts. Choosing another
+/// one changes `BootNext` right away; nothing else is touched.
+fn boot_choice(app: &App) -> Element<'_, Message> {
+    let Some(l) = app.leftovers.as_ref().filter(|l| l.slots.len() > 1) else {
+        return Space::new().into();
+    };
+    let mut choices = column![
+        text("Boot into this next").size(16).font(theme::semibold()),
+        text("The computer starts the chosen one at the next restart only. Change it here any time before restarting.")
+            .size(13)
+            .color(theme::muted()),
+    ]
+    .spacing(8);
+    for (i, slot) in l.slots.iter().enumerate() {
+        choices = choices.push(radio(
+            format!(
+                "{}  (partition {} {}, {}, Boot{:04X})",
+                slot.name,
+                slot.partition.partition_number,
+                slot.partition.label,
+                format_bytes(slot.partition.size_bytes),
+                slot.boot_entry.id
+            ),
+            i,
+            Some(l.boot_next),
+            Message::SetBootNext,
+        ));
+    }
+    if let Some(e) = &app.boot_next_error {
+        choices = choices.push(widgets::notice::<Message>("Could not change the next boot", e.message.clone(), theme::bad()));
+    }
+    widgets::card(choices)
 }

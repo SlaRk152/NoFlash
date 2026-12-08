@@ -19,7 +19,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 if dry {
                     "Dry run: nothing was really removed because nothing was really created."
                 } else {
-                    "The one-time boot entry and the NOFLASH partition were removed. You can extend C: again in Disk Management."
+                    "The NoFlash boot entries and partitions were removed. You can extend C: again in Disk Management."
                 },
                 theme::good(),
             ));
@@ -50,17 +50,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
             page = page.push(widgets::card(
                 column![
                     widgets::heading("Clean up", "This removes what NoFlash added. Windows and your files are not touched."),
-                    text(format!("1.  Remove the boot entry \"{}\" (Boot{:04X}).", l.entry.description, l.entry.id)).size(14),
-                    text(format!(
-                        "2.  Delete partition {} on disk {} ({}, {}) and give the space back.",
-                        l.partition.partition_number,
-                        l.partition.disk_number,
-                        l.partition.label,
-                        format_bytes(l.partition.size_bytes)
-                    ))
-                    .size(14),
+                    removal_list(l),
                     checkbox(app.cleanup_confirmed)
-                        .label("I understand the NOFLASH partition and everything on it will be deleted.")
+                        .label("I understand the NoFlash partitions and everything on them will be deleted.")
                         .on_toggle(Message::ToggleCleanupConfirm),
                 ]
                 .spacing(10),
@@ -77,4 +69,31 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
     }
     column![super::boot_menu::card(app), page].spacing(16).into()
+}
+
+/// Every boot entry and partition NoFlash made, in the order they are removed:
+/// the partition nearest the end of the disk first, each entry before its partition.
+fn removal_list(l: &crate::ui::Leftovers) -> Element<'_, Message> {
+    let mut order: Vec<_> = l.slots.iter().collect();
+    order.sort_by_key(|s| (s.partition.disk_number, std::cmp::Reverse(s.partition.offset_bytes)));
+    let mut list = column![].spacing(6);
+    let mut n = 1;
+    for slot in order {
+        list = list.push(
+            text(format!("{n}.  Remove the boot entry \"{}\" (Boot{:04X}).", slot.boot_entry.description, slot.boot_entry.id)).size(14),
+        );
+        list = list.push(
+            text(format!(
+                "{}.  Delete partition {} on disk {} ({}, {}) and give the space back.",
+                n + 1,
+                slot.partition.partition_number,
+                slot.partition.disk_number,
+                slot.partition.label,
+                format_bytes(slot.partition.size_bytes)
+            ))
+            .size(14),
+        );
+        n += 2;
+    }
+    list.into()
 }

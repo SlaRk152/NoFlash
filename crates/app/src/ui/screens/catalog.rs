@@ -2,10 +2,11 @@
 
 use iced::widget::{button, column, container, row, text, Space};
 use iced::{Center, Element, Fill};
+use noflash_core::disk::MAX_SLOTS;
 use noflash_core::distro::{DistroRelease, SecureBootSupport};
 
 use crate::ui::util::format_bytes;
-use crate::ui::{theme, widgets, App, Loadable, Message};
+use crate::ui::{theme, widgets, App, DownloadThen, Loadable, Message};
 
 struct Category {
     title: &'static str,
@@ -129,11 +130,17 @@ fn release_row<'a>(app: &App, index: usize, r: &'a DistroRelease) -> Element<'a,
             button(text("Download").size(14))
                 .style(theme::secondary)
                 .padding([6, 16])
-                .on_press_maybe((!app.inspecting).then_some(Message::Download(index, false))),
+                .on_press_maybe((!app.inspecting).then_some(Message::Download(index, DownloadThen::Fill))),
+            button(text("Download & add").size(14))
+                .style(theme::secondary)
+                .padding([6, 16])
+                .on_press_maybe(
+                    (!app.inspecting && app.images.len() < MAX_SLOTS).then_some(Message::Download(index, DownloadThen::Add)),
+                ),
             button(text("Download & install").size(14))
                 .style(theme::primary)
                 .padding([6, 16])
-                .on_press_maybe((!app.inspecting).then_some(Message::Download(index, true))),
+                .on_press_maybe((!app.inspecting).then_some(Message::Download(index, DownloadThen::Install))),
         ]
         .spacing(10)
         .align_y(Center),

@@ -55,7 +55,7 @@ pub fn needs_admin(items: &[CheckItem]) -> bool {
 const FAT32_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 const SPACE_MARGIN: u64 = 512 * 1024 * 1024;
 
-pub fn run(s: &Services, iso: &IsoImage) -> Vec<CheckItem> {
+pub fn run(s: &Services, isos: &[IsoImage]) -> Vec<CheckItem> {
     let mut items = Vec::new();
 
     items.push(if crate::elevate::is_elevated() {
@@ -123,7 +123,7 @@ pub fn run(s: &Services, iso: &IsoImage) -> Vec<CheckItem> {
                 CheckItem::new("BitLocker", Status::Pass, "The system drive is not encrypted with BitLocker.")
             });
             let available = v.max_shrink_bytes.unwrap_or(v.free_bytes);
-            let needed = iso.size_bytes + SPACE_MARGIN;
+            let needed: u64 = isos.iter().map(|i| i.size_bytes + SPACE_MARGIN).sum();
             items.push(if available >= needed {
                 CheckItem::new(
                     "Free space",
@@ -149,46 +149,69 @@ pub fn run(s: &Services, iso: &IsoImage) -> Vec<CheckItem> {
         }
     }
 
-    items.push(match iso.kind {
-        IsoKind::Linux => CheckItem::new("Image type", Status::Pass, "This looks like a Linux installer image."),
-        IsoKind::Windows => CheckItem::new(
-            "Image type",
-            Status::Warn,
-            "This looks like a Windows image. It can work as a source, but Windows images often hold a file over 4 GiB.",
-        ),
-        IsoKind::Unknown => CheckItem::new(
-            "Image type",
-            Status::Warn,
-            "NoFlash does not recognise this image. It may still work if it can start in UEFI mode.",
-        ),
-    });
+    items.push(image_type(isos));
+    items.push(uefi_check(isos));
+    items.push(fat32_check(isos));
 
-    items.push(if iso.uefi_bootable {
+    items
+}
+
+fn names(isos: &[&IsoImage]) -> String {
+    isos.iter().map(|i| super::util::file_name(&i.path)).collect::<Vec<_>>().join(", ")
+}
+
+fn image_type(isos: &[IsoImage]) -> CheckItem {
+    let odd: Vec<&IsoImage> = isos.iter().filter(|i| i.kind != IsoKind::Linux).collect();
+    if odd.is_empty() {
+        return CheckItem::new(
+            "Image type",
+            Status::Pass,
+            if isos.len() == 1 { "This looks like a Linux installer image." } else { "These look like Linux installer images." },
+        );
+    }
+    let single = isos.len() == 1;
+    let prefix = if single { String::new() } else { format!("{}: ", names(&odd)) };
+    let windows = odd.iter().any(|i| i.kind == IsoKind::Windows);
+    let detail = if windows {
+        "This looks like a Windows image. It can work as a source, but Windows images often hold a file over 4 GiB."
+    } else {
+        "NoFlash does not recognise this image. It may still work if it can start in UEFI mode."
+    };
+    CheckItem::new("Image type", Status::Warn, format!("{prefix}{detail}"))
+}
+
+fn uefi_check(isos: &[IsoImage]) -> CheckItem {
+    let bad: Vec<&IsoImage> = isos.iter().filter(|i| !i.uefi_bootable).collect();
+    if bad.is_empty() {
         CheckItem::new("Image is UEFI-bootable", Status::Pass, "The image contains a UEFI boot loader (EFI/BOOT/BOOTX64.EFI).")
     } else {
+        let prefix = if isos.len() == 1 { String::new() } else { format!("{}: ", names(&bad)) };
         CheckItem::new(
             "Image is UEFI-bootable",
             Status::Fail,
-            "The image has no UEFI boot loader, so the firmware could not start it from the new partition.",
+            format!("{prefix}The image has no UEFI boot loader, so the firmware could not start it from the new partition."),
         )
-    });
+    }
+}
 
-    items.push(if iso.largest_file_bytes < FAT32_LIMIT {
+fn fat32_check(isos: &[IsoImage]) -> CheckItem {
+    let bad: Vec<&IsoImage> = isos.iter().filter(|i| i.largest_file_bytes >= FAT32_LIMIT).collect();
+    if bad.is_empty() {
+        let largest = isos.iter().map(|i| i.largest_file_bytes).max().unwrap_or(0);
         CheckItem::new(
             "Fits on FAT32",
             Status::Pass,
-            format!("The largest file is {}, below the 4 GiB limit of FAT32.", format_bytes(iso.largest_file_bytes)),
+            format!("The largest file is {}, below the 4 GiB limit of FAT32.", format_bytes(largest)),
         )
     } else {
+        let prefix = if isos.len() == 1 { String::new() } else { format!("{}: ", names(&bad)) };
         CheckItem::new(
             "Fits on FAT32",
             Status::Fail,
             format!(
-                "The image holds a file of {}. FAT32, which UEFI firmware can read, cannot store files of 4 GiB or more.",
-                format_bytes(iso.largest_file_bytes)
+                "{prefix}The image holds a file of {}. FAT32, which UEFI firmware can read, cannot store files of 4 GiB or more.",
+                format_bytes(bad.iter().map(|i| i.largest_file_bytes).max().unwrap_or(0))
             ),
         )
-    });
-
-    items
+    }
 }

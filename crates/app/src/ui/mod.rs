@@ -14,10 +14,11 @@ use std::path::PathBuf;
 
 use iced::widget::{button, column, container, row, scrollable, text, Space};
 use iced::{Center, Element, Fill, Task, Theme};
-use noflash_core::boot::{BootEntry, MissingEntry, SecureBootState};
-use noflash_core::disk::{InstallPlan, PreparedPartition};
+use noflash_core::boot::{MissingEntry, SecureBootState};
+use noflash_core::disk::{InstallPlan, MAX_SLOTS};
 use noflash_core::distro::{DistroRelease, SecureBootSupport};
 use noflash_core::iso::IsoImage;
+use noflash_core::pipeline::InstalledSlot;
 use noflash_core::progress::{CancelToken, ProgressEvent};
 use noflash_core::ExecutionMode;
 
@@ -81,8 +82,19 @@ pub(crate) struct Running {
     pub cancel: CancelToken,
     pub last: Option<ProgressEvent>,
     pub cancelling: bool,
-    /// For a download: continue straight to the checks once the image is verified.
-    pub then_install: bool,
+    /// For a download: what to do with the image once it is verified.
+    pub then: DownloadThen,
+}
+
+/// What happens to a downloaded image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadThen {
+    /// Only fill the path box on the Source screen.
+    Fill,
+    /// Add it to "Images to install" and stay on the Source screen.
+    Add,
+    /// Add it and continue straight to the checks.
+    Install,
 }
 
 pub(crate) enum DoneState {
@@ -109,11 +121,12 @@ pub(crate) enum CleanupState {
     Finished(Result<(), AppError>),
 }
 
-/// What an install left behind, kept so it can be undone.
+/// What an install left behind, kept so it can be undone: every partition with its boot entry.
 #[derive(Clone)]
 pub(crate) struct Leftovers {
-    pub partition: PreparedPartition,
-    pub entry: BootEntry,
+    pub slots: Vec<InstalledSlot>,
+    /// Index into `slots` of the entry `BootNext` points at.
+    pub boot_next: usize,
 }
 
 pub(crate) struct App {
@@ -126,23 +139,27 @@ pub(crate) struct App {
     catalog: Loadable<Vec<DistroRelease>>,
     path_input: String,
     inspecting: bool,
+    /// After the image is read: go on to the checks (otherwise stay and add it to the list).
+    continue_after_inspect: bool,
     source_error: Option<AppError>,
     catalog_open: bool,
     open_groups: HashSet<usize>,
     open_tips: HashSet<&'static str>,
     /// Secure Boot state of this PC, once read.
     secure_boot: Option<SecureBootState>,
-    /// What the catalog says about the downloaded distribution (None for an own ISO).
-    chosen_secure_boot: Option<(String, SecureBootSupport)>,
+    /// What the catalog says about downloaded distributions, by ISO file name.
+    chosen_secure_boot: std::collections::HashMap<String, (String, SecureBootSupport)>,
     guides_return: Screen,
 
-    // Check
-    iso: Option<IsoImage>,
+    // Check: the images to install, 1..=MAX_SLOTS
+    images: Vec<IsoImage>,
     checks: Option<Vec<checks::CheckItem>>,
 
     // Review
     plan: Loadable<InstallPlan>,
     confirmed: bool,
+    /// Which image starts first at the next restart (index into `images`).
+    boot_first: usize,
 
     // Progress / Done
     running: Option<Running>,
@@ -153,6 +170,8 @@ pub(crate) struct App {
     cleanup: CleanupState,
     cleanup_confirmed: bool,
     cleanup_return: Screen,
+    /// Shown on the Done screen when changing the next boot target failed.
+    boot_next_error: Option<AppError>,
 
     // Boot menu protection
     boot_menu: BootMenuState,
@@ -171,14 +190,25 @@ pub(crate) enum Message {
     PathChanged(String),
     Browse,
     Browsed(Option<PathBuf>),
+    /// Read the image in the path box and continue with the images chosen so far.
     UsePath,
+    /// Read the image in the path box and add it to the list, staying on the Source screen.
+    AddPath,
+    RemoveImage(usize),
+    /// Continue to the checks with the list as it is.
+    ContinueWithImages,
     Inspected(Result<IsoImage, AppError>),
-    /// Download a catalog entry; the flag continues to the checks when it succeeds.
-    Download(usize, bool),
+    /// Download a catalog entry and then do the given thing with it.
+    Download(usize, DownloadThen),
     ChecksDone(Result<Vec<checks::CheckItem>, AppError>),
     RerunChecks,
     PlanLoaded(Result<InstallPlan, AppError>),
     ToggleConfirm(bool),
+    /// Review: which image starts first.
+    SetBootFirst(usize),
+    /// Done: point BootNext at another installed entry.
+    SetBootNext(usize),
+    BootNextSet(Result<usize, AppError>),
     StartInstall,
     Job(JobEvent),
     CancelJob,
@@ -186,7 +216,8 @@ pub(crate) enum Message {
     OpenCleanup,
     ToggleCleanupConfirm(bool),
     RunCleanup,
-    CleanupDone(Result<(), AppError>),
+    /// Indexes of the slots removed, and the error that stopped the removal, if any.
+    CleanupDone(Result<(Vec<usize>, Option<AppError>), AppError>),
     StartOver,
     ToggleCatalog,
     ToggleGroup(usize),
@@ -215,23 +246,26 @@ impl App {
             catalog: Loadable::Loading,
             path_input: String::new(),
             inspecting: false,
+            continue_after_inspect: true,
             source_error: None,
             catalog_open: false,
             open_groups: HashSet::from([0]),
             open_tips: HashSet::from([screens::guides::FIRST_OPEN]),
             secure_boot: None,
-            chosen_secure_boot: None,
+            chosen_secure_boot: Default::default(),
             guides_return: Screen::Source,
-            iso: None,
+            images: Vec::new(),
             checks: None,
             plan: Loadable::Loading,
             confirmed: false,
+            boot_first: 0,
             running: None,
             done: None,
             leftovers: None,
             cleanup: CleanupState::Idle,
             cleanup_confirmed: false,
             cleanup_return: Screen::Source,
+            boot_next_error: None,
             boot_menu: BootMenuState::Checking,
             restore: RestoreState::Idle,
             restore_confirmed: false,
@@ -258,10 +292,13 @@ impl App {
     }
 
     fn run_checks(&mut self) -> Task<Message> {
-        let Some(iso) = self.iso.clone() else { return Task::none() };
+        if self.images.is_empty() {
+            return Task::none();
+        }
+        let images = self.images.clone();
         self.checks = None;
         let s = self.services.clone();
-        Task::perform(blocking(move || Ok(checks::run(&s, &iso))), Message::ChecksDone)
+        Task::perform(blocking(move || Ok(checks::run(&s, &images))), Message::ChecksDone)
     }
 
     fn start_job(&mut self, job: Job, title: String) -> Task<Message> {
@@ -272,7 +309,7 @@ impl App {
             cancel: cancel.clone(),
             last: None,
             cancelling: false,
-            then_install: false,
+            then: DownloadThen::Fill,
         });
         self.screen = Screen::Progress;
         let rx = worker::start(self.services.clone(), job, cancel);
@@ -313,34 +350,37 @@ impl App {
                 return self.update(Message::UsePath);
             }
             Message::Browsed(None) => {}
-            Message::UsePath => {
-                let path = self.path_input.trim().trim_matches('"').to_string();
-                if path.is_empty() {
-                    self.source_error = Some(AppError::internal("Enter the path of an ISO file or use Browse."));
-                    return Task::none();
+            Message::UsePath => return self.read_path(true),
+            Message::AddPath => return self.read_path(false),
+            Message::RemoveImage(i) => {
+                if i < self.images.len() {
+                    self.images.remove(i);
+                    self.source_error = None;
                 }
-                self.source_error = None;
-                self.chosen_secure_boot = None;
-                self.inspecting = true;
-                let s = self.services.clone();
-                return Task::perform(blocking(move || s.iso.inspect(path.as_ref())), Message::Inspected);
+            }
+            Message::ContinueWithImages => {
+                if !self.images.is_empty() {
+                    self.screen = Screen::Check;
+                    return self.run_checks();
+                }
             }
             Message::Inspected(result) => {
                 self.inspecting = false;
                 match result {
-                    Ok(iso) => return self.accept_iso(iso),
+                    Ok(iso) => return self.accept_iso(iso, self.continue_after_inspect),
                     Err(e) => self.source_error = Some(e),
                 }
             }
-            Message::Download(index, then_install) => {
+            Message::Download(index, then) => {
                 if let Loadable::Ready(list) = &self.catalog {
                     if let Some(release) = list.get(index).cloned() {
                         self.source_error = None;
-                        self.chosen_secure_boot = Some((release.name.clone(), release.secure_boot));
+                        self.chosen_secure_boot
+                            .insert(release.iso_file_name.clone(), (release.name.clone(), release.secure_boot));
                         let title = format!("Downloading {} {}", release.name, release.version);
                         let task = self.start_job(Job::Download(release), title);
                         if let Some(r) = &mut self.running {
-                            r.then_install = then_install;
+                            r.then = then;
                         }
                         return task;
                     }
@@ -364,9 +404,33 @@ impl App {
                 };
             }
             Message::ToggleConfirm(v) => self.confirmed = v,
+            Message::SetBootFirst(i) => {
+                if i < self.images.len() {
+                    self.boot_first = i;
+                }
+            }
+            Message::SetBootNext(i) => {
+                if let Some(entry) = self.leftovers.as_ref().and_then(|l| l.slots.get(i)).map(|s| s.boot_entry.clone()) {
+                    self.boot_next_error = None;
+                    let s = self.services.clone();
+                    return Task::perform(
+                        blocking(move || s.boot.set_boot_next(&entry, s.mode).map(|()| i)),
+                        Message::BootNextSet,
+                    );
+                }
+            }
+            Message::BootNextSet(result) => match result {
+                Ok(i) => {
+                    if let Some(l) = &mut self.leftovers {
+                        l.boot_next = i;
+                    }
+                }
+                Err(e) => self.boot_next_error = Some(e),
+            },
             Message::StartInstall => {
                 if let (true, Loadable::Ready(plan)) = (self.confirmed, &self.plan) {
-                    let plan = plan.clone();
+                    let mut plan = plan.clone();
+                    plan.boot_first = self.boot_first.min(plan.slots.len().saturating_sub(1));
                     let title = if plan.mode == ExecutionMode::DryRun {
                         "Dry run: nothing on your disk changes"
                     } else {
@@ -382,18 +446,24 @@ impl App {
             }
             Message::Job(JobEvent::Finished(result)) => {
                 let was_download = self.running.as_ref().is_some_and(|r| r.stages.len() == 3);
-                let then_install = self.running.as_ref().is_some_and(|r| r.then_install);
+                let then = self.running.as_ref().map_or(DownloadThen::Fill, |r| r.then);
                 self.running = None;
                 match result {
-                    Ok(JobOutput::Downloaded(iso)) if then_install => return self.accept_iso(iso),
+                    Ok(JobOutput::Downloaded(iso)) if then == DownloadThen::Install => {
+                        return self.accept_iso(iso, true);
+                    }
+                    Ok(JobOutput::Downloaded(iso)) if then == DownloadThen::Add => {
+                        self.screen = Screen::Source;
+                        return self.accept_iso(iso, false);
+                    }
                     Ok(JobOutput::Downloaded(iso)) => {
                         // Plain download: back to the source picker with the verified file filled in.
                         self.path_input = iso.path.display().to_string();
                         self.screen = Screen::Source;
                     }
                     Ok(JobOutput::Installed(outcome)) => {
-                        self.leftovers =
-                            Some(Leftovers { partition: outcome.partition, entry: outcome.boot_entry });
+                        self.leftovers = Some(Leftovers { slots: outcome.slots, boot_next: outcome.boot_next });
+                        self.boot_next_error = None;
                         self.done = Some(DoneState::Installed);
                         self.screen = Screen::Done;
                     }
@@ -429,20 +499,42 @@ impl App {
                     let s = self.services.clone();
                     return Task::perform(
                         blocking(move || {
-                            // The boot entry goes first so the firmware never points at a missing partition.
-                            s.boot.remove_entry(&l.entry, s.mode)?;
-                            s.disk.remove(&l.partition, s.mode)
+                            // Each boot entry goes before its partition, the partition nearest the end
+                            // of the disk first, so freed space always lies next to the system volume.
+                            let r = noflash_core::pipeline::remove_installed(&*s.boot, &*s.disk, &l.slots, s.mode);
+                            Ok((r.removed, r.error.map(AppError::from)))
                         }),
                         Message::CleanupDone,
                     );
                 }
             }
             Message::CleanupDone(result) => {
-                if result.is_ok() {
-                    self.leftovers = None;
-                }
                 self.cleanup_confirmed = false;
-                self.cleanup = CleanupState::Finished(result);
+                let (removed, error) = match result {
+                    Ok(r) => r,
+                    Err(e) => (Vec::new(), Some(e)),
+                };
+                if let Some(l) = &mut self.leftovers {
+                    // Keep what is still there, so Clean up can be tried again.
+                    let mut i = 0;
+                    let kept: Vec<InstalledSlot> = l
+                        .slots
+                        .drain(..)
+                        .filter(|_| {
+                            i += 1;
+                            !removed.contains(&(i - 1))
+                        })
+                        .collect();
+                    l.boot_next = l.boot_next.min(kept.len().saturating_sub(1));
+                    l.slots = kept;
+                    if l.slots.is_empty() {
+                        self.leftovers = None;
+                    }
+                }
+                self.cleanup = CleanupState::Finished(match error {
+                    None => Ok(()),
+                    Some(e) => Err(e),
+                });
             }
             Message::ToggleCatalog => self.catalog_open = !self.catalog_open,
             Message::ToggleGroup(i) => {
@@ -514,8 +606,9 @@ impl App {
                 theme::save(kind);
             }
             Message::StartOver => {
-                self.iso = None;
-                self.chosen_secure_boot = None;
+                self.images.clear();
+                self.boot_first = 0;
+                self.chosen_secure_boot.clear();
                 self.checks = None;
                 self.done = None;
                 self.confirmed = false;
@@ -527,20 +620,63 @@ impl App {
         Task::none()
     }
 
-    fn accept_iso(&mut self, iso: IsoImage) -> Task<Message> {
-        self.iso = Some(iso);
-        self.screen = Screen::Check;
-        self.run_checks()
+    /// Reads the image in the path box. With `then_continue` the checks follow;
+    /// otherwise the image only joins the list.
+    /// Downloaded images in the list whose distribution may need Secure Boot off.
+    pub(crate) fn secure_boot_risks(&self) -> Vec<&str> {
+        self.images
+            .iter()
+            .filter_map(|iso| iso.path.file_name().and_then(|f| f.to_str()))
+            .filter_map(|f| self.chosen_secure_boot.get(f))
+            .filter(|(_, s)| matches!(s, SecureBootSupport::NeedsOff | SecureBootSupport::Unknown))
+            .map(|(n, _)| n.as_str())
+            .collect()
+    }
+
+    fn read_path(&mut self, then_continue: bool) -> Task<Message> {
+        let path = self.path_input.trim().trim_matches('"').to_string();
+        if path.is_empty() {
+            self.source_error = Some(AppError::internal("Enter the path of an ISO file or use Browse."));
+            return Task::none();
+        }
+        self.source_error = None;
+        self.inspecting = true;
+        self.continue_after_inspect = then_continue;
+        let s = self.services.clone();
+        Task::perform(blocking(move || s.iso.inspect(path.as_ref())), Message::Inspected)
+    }
+
+    /// Adds the image to the list (once) and, when asked, goes on to the checks.
+    fn accept_iso(&mut self, iso: IsoImage, then_continue: bool) -> Task<Message> {
+        if !self.images.iter().any(|i| i.path == iso.path) {
+            if self.images.len() >= MAX_SLOTS {
+                self.source_error =
+                    Some(AppError::internal(format!("You can install at most {MAX_SLOTS} images at once. Remove one first.")));
+                self.screen = Screen::Source;
+                return Task::none();
+            }
+            self.images.push(iso);
+        }
+        self.source_error = None;
+        self.path_input.clear();
+        if then_continue {
+            self.screen = Screen::Check;
+            self.run_checks()
+        } else {
+            Task::none()
+        }
     }
 
     fn go(&mut self, screen: Screen) -> Task<Message> {
         self.screen = screen;
         if screen == Screen::Review {
             self.confirmed = false;
+            self.boot_first = 0;
             self.plan = Loadable::Loading;
-            if let Some(iso) = self.iso.clone() {
+            if !self.images.is_empty() {
+                let images = self.images.clone();
                 let s = self.services.clone();
-                return Task::perform(blocking(move || s.disk.plan(&iso, s.mode)), Message::PlanLoaded);
+                return Task::perform(blocking(move || s.disk.plan(&images, s.mode)), Message::PlanLoaded);
             }
         }
         Task::none()

@@ -55,10 +55,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let blocked = app.checks.as_ref().is_some_and(|c| !can_continue(c));
     let mut page = column![widgets::card(list)].spacing(16);
-    if let Some(iso) = &app.iso {
-        page = page.push(
-            text(format!("Image: {}", iso.path.display())).size(13).color(theme::muted()),
-        );
+    for iso in &app.images {
+        page = page.push(text(format!("Image: {}", iso.path.display())).size(13).color(theme::muted()));
     }
     if blocked {
         page = page.push(widgets::notice::<Message>(

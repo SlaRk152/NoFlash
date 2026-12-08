@@ -1,13 +1,12 @@
 //! Screen 3: before and after, and the confirmation.
 
-use iced::widget::{button, checkbox, column, row, text, Space};
+use iced::widget::{button, checkbox, column, radio, row, text, Space};
 use iced::{Element, Fill};
 use noflash_core::boot::SecureBootState;
 use noflash_core::disk::{InstallPlan, PartitionStyle};
-use noflash_core::distro::SecureBootSupport;
 use noflash_core::ExecutionMode;
 
-use crate::ui::util::format_bytes;
+use crate::ui::util::{file_name, format_bytes};
 use crate::ui::widgets::{self, Segment};
 use crate::ui::{theme, App, Loadable, Message, Screen};
 
@@ -44,7 +43,9 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
     let v = &plan.source_volume;
     let drive = v.drive_letter.map(|c| format!("{c}:")).unwrap_or_else(|| "System drive".into());
     let used = v.size_bytes.saturating_sub(v.free_bytes);
-    let new = plan.new_partition_bytes.min(v.free_bytes);
+    let total = plan.total_bytes();
+    let new = total.min(v.free_bytes);
+    let many = plan.slots.len() > 1;
     let dry = plan.mode == ExecutionMode::DryRun;
 
     let before = widgets::partition_bar(
@@ -54,39 +55,58 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
             Segment { label: format!("{drive} free"), bytes: v.free_bytes, color: theme::neutral() },
         ],
     );
-    let after = widgets::partition_bar(
-        "After",
-        &[
-            Segment { label: format!("{drive} used"), bytes: used, color: theme::accent() },
-            Segment { label: format!("{drive} free"), bytes: v.free_bytes - new, color: theme::neutral() },
-            Segment { label: format!("{} (new)", plan.label), bytes: new, color: theme::good() },
-        ],
-    );
+    let mut after_segments = vec![
+        Segment { label: format!("{drive} used"), bytes: used, color: theme::accent() },
+        Segment { label: format!("{drive} free"), bytes: v.free_bytes - new, color: theme::neutral() },
+    ];
+    for slot in &plan.slots {
+        after_segments.push(Segment {
+            label: format!("{} (new)", slot.label),
+            bytes: slot.partition_bytes,
+            color: theme::good(),
+        });
+    }
+    let after = widgets::partition_bar("After", &after_segments);
 
     let style = match plan.partition_style {
         PartitionStyle::Gpt => "GPT",
         PartitionStyle::Mbr => "MBR",
     };
-    let iso_name = plan.iso.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let changes = [
-        format!(
-            "Shrink {drive} by {}, from {} to {}.",
-            format_bytes(plan.new_partition_bytes),
-            format_bytes(v.size_bytes),
-            format_bytes(v.size_bytes.saturating_sub(plan.new_partition_bytes))
-        ),
-        format!(
-            "Create a new {} FAT32 partition named {} on disk {} ({style}).",
-            format_bytes(plan.new_partition_bytes),
-            plan.label,
-            v.disk_number
-        ),
-        format!("Copy the contents of {iso_name} onto that partition."),
-        "Add a one-time UEFI boot entry and tell the firmware to use it for the next restart only.".to_string(),
-    ];
-    let mut changes = Vec::from(changes);
+    let mut changes = vec![format!(
+        "Shrink {drive} by {}, from {} to {}.",
+        format_bytes(total),
+        format_bytes(v.size_bytes),
+        format_bytes(v.size_bytes.saturating_sub(total))
+    )];
+    for slot in &plan.slots {
+        let iso_name = file_name(&slot.iso.path);
+        if many {
+            changes.push(format!(
+                "Create a new {} FAT32 partition named {} on disk {} ({style}) and copy the contents of {iso_name} onto it.",
+                format_bytes(slot.partition_bytes),
+                slot.label,
+                v.disk_number
+            ));
+        } else {
+            changes.push(format!(
+                "Create a new {} FAT32 partition named {} on disk {} ({style}).",
+                format_bytes(slot.partition_bytes),
+                slot.label,
+                v.disk_number
+            ));
+            changes.push(format!("Copy the contents of {iso_name} onto that partition."));
+        }
+    }
     if plan.suspend_bitlocker {
-        changes.insert(changes.len() - 1, "Suspend BitLocker on the system drive for one restart. It turns back on automatically.".to_string());
+        changes.push("Suspend BitLocker on the system drive for one restart. It turns back on automatically.".to_string());
+    }
+    if many {
+        let first = plan.slots.get(app.boot_first).map(|s| s.name.as_str()).unwrap_or_default();
+        changes.push(format!(
+            "Add one UEFI boot entry per image (\"NoFlash: <name>\") without changing the boot order, and tell the firmware to start \"{first}\" at the next restart only."
+        ));
+    } else {
+        changes.push("Add a one-time UEFI boot entry and tell the firmware to use it for the next restart only.".to_string());
     }
     let mut change_list = column![text("Exactly what will change").size(16).font(theme::semibold())].spacing(6);
     for (i, c) in changes.into_iter().enumerate() {
@@ -103,10 +123,16 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
             .spacing(16)
         ),
         widgets::card(change_list),
+        start_first(app, plan),
         widgets::card(
             column![
                 text("What stays the same").size(16).font(theme::semibold()),
-                text("The next restart starts the installer once. After that, the computer starts Windows as usual: Windows stays the default and your files are not touched. You can undo everything with Clean up.").size(14),
+                text(if many {
+                    "The next restart starts the image you chose, once. After that, the computer starts Windows as usual: Windows stays the default and your files are not touched. The other images stay in the firmware boot menu, so you can pick them there or change the choice on the next screen. You can undo everything with Clean up."
+                } else {
+                    "The next restart starts the installer once. After that, the computer starts Windows as usual: Windows stays the default and your files are not touched. You can undo everything with Clean up."
+                })
+                .size(14),
             ]
             .spacing(6)
         ),
@@ -119,9 +145,9 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
     ]
     .spacing(16);
 
-    if let (Some(SecureBootState::On), Some((name, SecureBootSupport::NeedsOff | SecureBootSupport::Unknown))) =
-        (app.secure_boot, &app.chosen_secure_boot)
-    {
+    let risky = app.secure_boot_risks();
+    if app.secure_boot == Some(SecureBootState::On) && !risky.is_empty() {
+        let name = risky.join(", ");
         page = page.push(widgets::notice::<Message>(
             "Secure Boot is on",
             format!("{name} may not start with Secure Boot on. Turn it off in the firmware settings first (see Guides), or the installer may be refused."),
@@ -148,4 +174,27 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
             .spacing(10),
         )
         .into()
+}
+
+/// "Start first": which image the computer starts at the next restart. Only with several images.
+fn start_first<'a>(app: &'a App, plan: &'a InstallPlan) -> Element<'a, Message> {
+    if plan.slots.len() < 2 {
+        return Space::new().into();
+    }
+    let mut choices = column![
+        text("Start first").size(16).font(theme::semibold()),
+        text("Every image gets its own boot entry. Choose the one the next restart starts; you can change this later.")
+            .size(13)
+            .color(theme::muted()),
+    ]
+    .spacing(8);
+    for (i, slot) in plan.slots.iter().enumerate() {
+        choices = choices.push(radio(
+            format!("{}  ({}, {})", slot.name, slot.label, format_bytes(slot.partition_bytes)),
+            i,
+            Some(app.boot_first),
+            Message::SetBootFirst,
+        ));
+    }
+    widgets::card(choices)
 }
