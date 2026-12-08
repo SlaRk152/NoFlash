@@ -18,6 +18,12 @@ const EMBEDDED_KEYS: &[(&str, &str)] = &[
     ("843938DF228D22F7B3742BC0D94AA3F0EFE21092", include_str!("../keys/ubuntu-2012.asc")),
     ("DF9B9C49EAA9298432589D76DA87E80D6294BE9B", include_str!("../keys/debian-2011.asc")),
     ("27DEB15644C6B3CF3BD7D291300F846BA25BAE09", include_str!("../keys/mint.asc")),
+    ("40DFB630FF42BCFFB047046CF0134EE680CAC571", include_str!("../keys/omarchy.asc")),
+    ("882DCFE48E2051D48E2562ABF3B607488DB35A47", include_str!("../keys/cachyos.asc")),
+    ("8F43FC374CD4CEEA19CEE323E3D8752ACDF595A1", include_str!("../keys/endeavouros.asc")),
+    ("3B794DE6D4320FCE594F4171279E7CF5D8D56EC8", include_str!("../keys/manjaro.asc")),
+    ("AD485664E901B867051AB15F35A2F86E29B700A4", include_str!("../keys/opensuse.asc")),
+    ("827C8569F2518CC677FECA1AED65462EC8D5E4C5", include_str!("../keys/kali.asc")),
 ];
 
 /// Removes spaces and upper-cases a fingerprint such as `27DE B156 ...`.

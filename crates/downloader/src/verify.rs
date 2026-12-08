@@ -9,6 +9,8 @@
 //!   and the digest for the ISO is read from the *verified* text.
 //! * `checksum` present: the image must match it too. If both a pinned checksum and a
 //!   signed list are present they must agree.
+//! * `unsigned_checksums_url` (no signature, no pinned checksum): the official list is
+//!   fetched over HTTPS and the entry for the ISO (or a bare digest file) is used.
 //! * Neither: there is nothing to verify against, so verification fails
 //!   (`Error::Unsupported`) instead of silently passing.
 //!
@@ -24,7 +26,7 @@ use noflash_core::distro::{Checksum, DistroRelease, SignatureInfo, Verifier};
 use noflash_core::progress::{CancelToken, ProgressSink};
 use noflash_core::{Error, Result};
 
-use crate::checksums::{Meter, MeteredReader, digest_hex, find_checksum, hash_file};
+use crate::checksums::{Meter, MeteredReader, digest_hex, find_checksum, find_checksum_or_bare, hash_file};
 use crate::http::{fetch_small, https_agent};
 use crate::openpgp::{load_pinned_key, verify_cleartext, verify_detached};
 
@@ -58,15 +60,27 @@ impl Verifier for ChecksumVerifier {
 pub(crate) fn signs_iso(info: &SignatureInfo, release: &DistroRelease) -> bool {
     let path = info.signature_url.split(['?', '#']).next().unwrap_or("");
     let last = path.rsplit('/').next().unwrap_or("");
-    !release.iso_file_name.is_empty() && last.starts_with(&release.iso_file_name)
+    // `<iso>.sig`, not `<iso>.sha256.asc` (openSUSE signs the checksum file).
+    !release.iso_file_name.is_empty()
+        && last
+            .strip_prefix(release.iso_file_name.as_str())
+            .is_some_and(|rest| matches!(rest, "" | ".sig" | ".asc" | ".gpg" | ".sign" | ".sign.asc"))
 }
 
 /// Fetches and checks the checksum list / signature. `fetch` returns the body of an HTTPS URL.
 fn make_plan(release: &DistroRelease, fetch: &dyn Fn(&str) -> Result<Vec<u8>>) -> Result<Plan> {
     let Some(info) = &release.signature else {
-        return match &release.checksum {
-            Some(c) => Ok(Plan { expected: Some(c.clone()), iso_signature: None }),
-            None => Err(Error::Unsupported(format!(
+        return match (&release.checksum, &release.unsigned_checksums_url) {
+            (Some(c), _) => Ok(Plan { expected: Some(c.clone()), iso_signature: None }),
+            (None, Some(url)) => {
+                // No signature exists: HTTPS to the official host is the only trust anchor.
+                let text = utf8(fetch(url)?, url)?;
+                let listed = find_checksum_or_bare(&text, &release.iso_file_name).ok_or_else(|| {
+                    Error::Network(format!("{url}: no checksum for {}", release.iso_file_name))
+                })?;
+                Ok(Plan { expected: Some(listed), iso_signature: None })
+            }
+            (None, None) => Err(Error::Unsupported(format!(
                 "{}: no checksum or signature is available to verify the image",
                 release.name
             ))),
@@ -98,7 +112,7 @@ fn make_plan(release: &DistroRelease, fetch: &dyn Fn(&str) -> Result<Vec<u8>>) -
         body
     };
 
-    let listed = find_checksum(&signed_text, &release.iso_file_name).ok_or_else(|| {
+    let listed = find_signed_entry(&signed_text, &release.iso_file_name).ok_or_else(|| {
         Error::SignatureInvalid(format!(
             "the signed checksum list has no entry for {}",
             release.iso_file_name
@@ -112,6 +126,16 @@ fn make_plan(release: &DistroRelease, fetch: &dyn Fn(&str) -> Result<Vec<u8>>) -
         }
     }
     Ok(Plan { expected: Some(listed), iso_signature: None })
+}
+
+/// The digest for `file_name` in a verified list. A list with exactly one entry belongs to
+/// the image it accompanies even when it names a dated file (openSUSE's `...-Current.iso.sha256`
+/// names the `Snapshot...` file).
+fn find_signed_entry(text: &str, file_name: &str) -> Option<Checksum> {
+    find_checksum(text, file_name).or_else(|| {
+        let mut entries = crate::checksums::parse_checksum_list(text);
+        (entries.len() == 1).then(|| entries.remove(0).1)
+    })
 }
 
 fn utf8(bytes: Vec<u8>, url: &str) -> Result<String> {
@@ -377,13 +401,97 @@ mod tests {
         use noflash_core::distro::DistroCatalog;
         let agent = https_agent(Duration::from_secs(30)).unwrap();
         for r in crate::BuiltinCatalog::default().releases().unwrap() {
-            if signs_iso(r.signature.as_ref().unwrap(), &r) {
+            if r.signature.as_ref().is_some_and(|s| signs_iso(s, &r)) {
                 continue;
             }
             let plan = make_plan(&r, &|u| fetch_small(&agent, u)).unwrap_or_else(|e| panic!("{}: {e}", r.id));
+            if r.signature.is_none() {
+                println!("{} unsigned list ok", r.id);
+            }
             assert!(plan.expected.is_some(), "{}", r.id);
             println!("{} ok: {:?}", r.id, plan.expected);
         }
+    }
+
+    #[test]
+    fn unsigned_checksum_list_and_bare_hash() {
+        let h = "ab".repeat(32);
+        let mut r = release("x.iso", None, None);
+        r.unsigned_checksums_url = Some("https://x/sums".into());
+        let files = [("https://x/sums", format!("{} other.iso
+{h} *x.iso
+", "cd".repeat(32)).into_bytes())];
+        let plan = make_plan(&r, &fake_fetch(&files)).unwrap();
+        assert_eq!(plan.expected, Some(Checksum::Sha256(h.clone())));
+
+        let files = [("https://x/sums", format!("{}
+", h.to_uppercase()).into_bytes())];
+        let plan = make_plan(&r, &fake_fetch(&files)).unwrap();
+        assert_eq!(plan.expected, Some(Checksum::Sha256(h.clone())));
+
+        // A multi-entry list without our file must not be taken for a bare hash.
+        let files = [("https://x/sums", format!("{h}  a.iso
+{h}  b.iso
+").into_bytes())];
+        assert!(make_plan(&r, &fake_fetch(&files)).is_err());
+        assert!(make_plan(&r, &fake_fetch(&[])).is_err());
+
+        // A pinned checksum wins and nothing is fetched.
+        r.checksum = Some(Checksum::Sha256("0".repeat(64)));
+        assert!(make_plan(&r, &fake_fetch(&[])).is_ok());
+    }
+
+    #[test]
+    fn opensuse_signed_single_entry_list() {
+        let r = release(
+            "openSUSE-Tumbleweed-KDE-Live-x86_64-Current.iso",
+            Some(info(
+                "https://x/Current.iso.sha256",
+                "https://x/openSUSE-Tumbleweed-KDE-Live-x86_64-Current.iso.sha256.asc",
+                "AD485664E901B867051AB15F35A2F86E29B700A4",
+            )),
+            None,
+        );
+        assert!(!signs_iso(r.signature.as_ref().unwrap(), &r));
+        let files = [
+            ("https://x/Current.iso.sha256", include_bytes!("../testdata/tumbleweed-kde-live.sha256").to_vec()),
+            (
+                "https://x/openSUSE-Tumbleweed-KDE-Live-x86_64-Current.iso.sha256.asc",
+                include_bytes!("../testdata/tumbleweed-kde-live.sha256.asc").to_vec(),
+            ),
+        ];
+        let plan = make_plan(&r, &fake_fetch(&files)).unwrap();
+        assert!(matches!(plan.expected, Some(Checksum::Sha256(ref h)) if h.starts_with("a9ac5e95")));
+        let mut evil = files.clone();
+        evil[0].1[0] = b'b';
+        assert!(matches!(make_plan(&r, &fake_fetch(&evil)).err(), Some(Error::SignatureInvalid(_))));
+    }
+
+    #[test]
+    fn kubuntu_and_kali_lists() {
+        let r = release(
+            "kubuntu-26.04.1-desktop-amd64.iso",
+            Some(info("https://x/S", "https://x/S.gpg", UBUNTU_FP)),
+            None,
+        );
+        let files = [
+            ("https://x/S", include_bytes!("../testdata/kubuntu-26.04.1-SHA256SUMS").to_vec()),
+            ("https://x/S.gpg", include_bytes!("../testdata/kubuntu-26.04.1-SHA256SUMS.gpg").to_vec()),
+        ];
+        let plan = make_plan(&r, &fake_fetch(&files)).unwrap();
+        assert!(matches!(plan.expected, Some(Checksum::Sha256(ref h)) if h.starts_with("831e4d4b")));
+
+        let r = release(
+            "kali-linux-2026.3-installer-amd64.iso",
+            Some(info("https://x/S", "https://x/S.gpg", "827C8569F2518CC677FECA1AED65462EC8D5E4C5")),
+            None,
+        );
+        let files = [
+            ("https://x/S", include_bytes!("../testdata/kali-2026.3-SHA256SUMS").to_vec()),
+            ("https://x/S.gpg", include_bytes!("../testdata/kali-2026.3-SHA256SUMS.gpg").to_vec()),
+        ];
+        let plan = make_plan(&r, &fake_fetch(&files)).unwrap();
+        assert!(matches!(plan.expected, Some(Checksum::Sha256(ref h)) if h.starts_with("db9cbed3")));
     }
 
     #[test]
@@ -393,5 +501,7 @@ mod tests {
         assert!(signs_iso(&arch, &r));
         let list = info("https://a/SHA256SUMS", "https://a/SHA256SUMS.gpg", "");
         assert!(!signs_iso(&list, &r));
+        let sums = info("https://a/x", "https://a/archlinux-x86_64.iso.sha256.asc", "");
+        assert!(!signs_iso(&sums, &r));
     }
 }

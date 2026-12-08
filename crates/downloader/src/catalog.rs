@@ -19,10 +19,40 @@
 //!   https://www.debian.org/CD/verify (list of CD signing keys).
 //! * Linux Mint, 27DEB15644C6B3CF3BD7D291300F846BA25BAE09:
 //!   https://linuxmint-installation-guide.readthedocs.io/en/latest/verify.html.
+//!
+//! Added 2026-12-08 (the key blocks are in `keys/`; each unit-tested against its fingerprint):
+//! * Omarchy, 40DFB630FF42BCFFB047046CF0134EE680CAC571: README of
+//!   https://github.com/omacom-io/omarchy-iso; key from keys.openpgp.org (UID pkgs@omarchy.org).
+//! * CachyOS, 882DCFE48E2051D48E2562ABF3B607488DB35A47: the official wiki
+//!   (https://wiki.cachyos.org/cachyos_basic/download/) imports key F3B607488DB35A47, which is
+//!   the tail of this fingerprint; the issuer fingerprint inside
+//!   cachyos-desktop-linux-261123.iso.sig is the same, and keys.openpgp.org lists it for
+//!   admin@cachyos.org.
+//! * EndeavourOS, 8F43FC374CD4CEEA19CEE323E3D8752ACDF595A1 (Johannes Kamprad): the download
+//!   page (https://endeavouros.com/latest-release/) tells users to import key CDF595A1, the tail
+//!   of this fingerprint; the issuer fingerprint in EndeavourOS_Titan-Nova-2026.08.15.iso.sig
+//!   is the same and keys.openpgp.org holds that key.
+//! * Manjaro Build Server, 3B794DE6D4320FCE594F4171279E7CF5D8D56EC8: the Manjaro forum guide
+//!   https://forum.manjaro.org/t/root-tip-how-to-forum-mini-guide-to-verify-iso-signature/146680
+//!   (gpg --recv-keys of this fingerprint); same issuer fingerprint in the .iso.sig of
+//!   manjaro-kde-26.1.0; keys.openpgp.org has it for build@manjaro.org.
+//! * openSUSE Project Signing Key (2022), AD485664E901B867051AB15F35A2F86E29B700A4: the key is
+//!   served by openSUSE itself (https://download.opensuse.org/tumbleweed/repo/oss/repodata/repomd.xml.key);
+//!   it is the issuer of Tumbleweed-*-Current.iso.sha256.asc.
+//! * Kali Linux archive key (2025), 827C8569F2518CC677FECA1AED65462EC8D5E4C5:
+//!   https://www.kali.org/docs/introduction/download-official-kali-linux-images/ and
+//!   https://archive.kali.org/archive-key.asc; issuer of cdimage.kali.org/current/SHA256SUMS.gpg.
+//! * Kubuntu uses the Ubuntu CD key above (issuer of cdimage.ubuntu.com/kubuntu/.../SHA256SUMS.gpg).
+//!
+//! Without any signature (HTTPS to the official host is the trust anchor): NixOS
+//! (.iso.sha256 next to the image), Pop!_OS (SHA256SUMS in the build directory), Bazzite
+//! (-CHECKSUM file). Pinned checksums copied from the vendor's official pages: Zorin OS
+//! (https://help.zorin.com/docs/getting-started/check-the-integrity-of-your-copy-of-zorin-os/)
+//! and elementary OS (https://elementary.io/docs/installation).
 
 use std::time::Duration;
 
-use noflash_core::distro::{Arch, DistroCatalog, DistroRelease, SignatureInfo};
+use noflash_core::distro::{Arch, Checksum, DistroCatalog, DistroRelease, SignatureInfo};
 use noflash_core::Result;
 
 use crate::http::{fetch_small, https_agent};
@@ -48,6 +78,18 @@ fn specs() -> Vec<Spec> {
         Spec { build: debian_live_gnome, refresh: Some(Refresh { list_url: "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/SHA256SUMS", apply: debian_live_refresh }) },
         Spec { build: debian_netinst, refresh: Some(Refresh { list_url: "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/SHA256SUMS", apply: debian_netinst_refresh }) },
         Spec { build: arch_linux, refresh: Some(Refresh { list_url: "https://archlinux.org/iso/latest/sha256sums.txt", apply: arch_refresh }) },
+        Spec { build: omarchy, refresh: Some(Refresh { list_url: "https://api.github.com/repos/omacom/omarchy/releases/latest", apply: omarchy_refresh }) },
+        Spec { build: nixos_graphical, refresh: Some(Refresh { list_url: "https://channels.nixos.org/nixos-26.11/latest-nixos-graphical-x86_64-linux.iso.sha256", apply: nixos_refresh }) },
+        Spec { build: cachyos, refresh: Some(Refresh { list_url: "https://cachyos.org/download/", apply: cachyos_refresh }) },
+        Spec { build: endeavouros, refresh: Some(Refresh { list_url: "https://mirror.moson.org/endeavouros/iso/", apply: endeavouros_refresh }) },
+        Spec { build: manjaro_kde, refresh: None },
+        Spec { build: pop_os, refresh: Some(Refresh { list_url: "https://api.pop-os.org/builds/26.04/generic?arch=amd64", apply: pop_refresh }) },
+        Spec { build: bazzite_kde, refresh: None },
+        Spec { build: opensuse_tumbleweed, refresh: None },
+        Spec { build: zorin_core, refresh: None },
+        Spec { build: kubuntu_lts, refresh: Some(Refresh { list_url: "https://cdimage.ubuntu.com/kubuntu/releases/26.04/release/SHA256SUMS", apply: kubuntu_refresh }) },
+        Spec { build: elementary_os, refresh: None },
+        Spec { build: kali_installer, refresh: Some(Refresh { list_url: "https://cdimage.kali.org/current/SHA256SUMS", apply: kali_refresh }) },
     ]
 }
 
@@ -286,7 +328,478 @@ fn arch_refresh(r: &mut DistroRelease, list: &str) -> Option<()> {
     Some(())
 }
 
+// ---------------------------------------------------------------- Omarchy
+
+const OMARCHY_FP: &str = "40DFB630FF42BCFFB047046CF0134EE680CAC571";
+
+fn omarchy_release(version: &str, size: Option<u64>, checksum: Option<Checksum>) -> DistroRelease {
+    let dir = "https://iso.omarchy.org";
+    let file = format!("omarchy-{version}-x86.iso");
+    DistroRelease {
+        id: "omarchy".into(),
+        name: "Omarchy".into(),
+        version: version.into(),
+        arch: Arch::X86_64,
+        iso_url: format!("{dir}/{file}"),
+        // The signature covers the ISO itself; the .sha256 is an extra integrity check.
+        signature: sig(&format!("{dir}/{file}.sha256"), &format!("{dir}/{file}.sig"), OMARCHY_FP),
+        iso_file_name: file,
+        checksum,
+        unsigned_checksums_url: None,
+        size_bytes: size,
+        homepage: "https://omarchy.org".into(),
+        summary: "Opinionated Arch + Hyprland setup for keyboard-driven developers.".into(),
+    }
+}
+
+fn omarchy() -> DistroRelease {
+    // Verified 2026-12-08: https://iso.omarchy.org/ (6438563840 bytes, sha256 84fcde71...1c55).
+    omarchy_release(
+        "4.6.0",
+        Some(6_438_563_840),
+        Some(Checksum::Sha256("84fcde71310d0e121099653788a5e36f7d46658fcbfbb94fa7fbf4462f1b1c55".into())),
+    )
+}
+
+/// Reads `"tag_name": "v4.6.0"` from the GitHub release JSON. The signature decides trust.
+fn omarchy_refresh(r: &mut DistroRelease, json: &str) -> Option<()> {
+    let tag = json_string(json, "tag_name")?;
+    let v = tag.strip_prefix('v').unwrap_or(&tag);
+    version_key(v)?;
+    if v != r.version {
+        *r = omarchy_release(v, None, None);
+    }
+    Some(())
+}
+
+// ---------------------------------------------------------------- NixOS
+
+fn nixos_release(version: &str) -> Option<DistroRelease> {
+    // `version` looks like 26.11.1344.c8885d2a398f; the directory is nixos/<YY.MM>/nixos-<version>.
+    let series: Vec<&str> = version.split('.').take(2).collect();
+    if series.len() != 2 || !series.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    if !version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
+        return None;
+    }
+    let dir = format!("https://releases.nixos.org/nixos/{}.{}/nixos-{version}", series[0], series[1]);
+    let file = format!("nixos-graphical-{version}-x86_64-linux.iso");
+    Some(DistroRelease {
+        id: "nixos-graphical".into(),
+        name: "NixOS (graphical)".into(),
+        version: version.into(),
+        arch: Arch::X86_64,
+        iso_url: format!("{dir}/{file}"),
+        unsigned_checksums_url: Some(format!("{dir}/{file}.sha256")),
+        iso_file_name: file,
+        checksum: None,
+        signature: None,
+        size_bytes: None,
+        homepage: "https://nixos.org".into(),
+        summary: "Declarative Linux: the whole system is configured from one file. Graphical installer.".into(),
+    })
+}
+
+fn nixos_graphical() -> DistroRelease {
+    // Verified 2026-12-08: stable channel nixos-26.11 on https://nixos.org/download/
+    // (latest-nixos-graphical-x86_64-linux.iso redirects here), 4009754624 bytes.
+    let mut r = nixos_release("26.11.1344.c8885d2a398f").expect("valid pinned version");
+    r.size_bytes = Some(4_009_754_624);
+    r
+}
+
+/// The `.sha256` of the channel's "latest" alias names the current build.
+fn nixos_refresh(r: &mut DistroRelease, list: &str) -> Option<()> {
+    let (name, _) = crate::checksums::parse_checksum_list(list).into_iter().next()?;
+    let v = name.strip_prefix("nixos-graphical-")?.strip_suffix("-x86_64-linux.iso")?;
+    if v != r.version {
+        *r = nixos_release(v)?;
+    }
+    Some(())
+}
+
+// ---------------------------------------------------------------- CachyOS
+
+fn cachyos_release(date: &str) -> DistroRelease {
+    let dir = format!("https://cdn77.cachyos.org/ISO/desktop/{date}");
+    let file = format!("cachyos-desktop-linux-{date}.iso");
+    DistroRelease {
+        id: "cachyos".into(),
+        name: "CachyOS".into(),
+        version: date.into(),
+        arch: Arch::X86_64,
+        iso_url: format!("{dir}/{file}"),
+        signature: sig(
+            &format!("{dir}/{file}.sha256"),
+            &format!("{dir}/{file}.sig"),
+            "882DCFE48E2051D48E2562ABF3B607488DB35A47",
+        ),
+        iso_file_name: file,
+        checksum: None,
+        unsigned_checksums_url: None,
+        size_bytes: None,
+        homepage: "https://cachyos.org".into(),
+        summary: "Fast Arch-based desktop with an optimised kernel; great for gaming.".into(),
+    }
+}
+
+fn cachyos() -> DistroRelease {
+    // Verified 2026-12-08: https://cachyos.org/download/ (KDE desktop edition, 3230695424 bytes).
+    let mut r = cachyos_release("261123");
+    r.size_bytes = Some(3_230_695_424);
+    r
+}
+
+/// Finds the newest `desktop/<YYMMDD>/cachyos-desktop-linux-<YYMMDD>.iso` on the download page.
+fn cachyos_refresh(r: &mut DistroRelease, page: &str) -> Option<()> {
+    let marker = "cachyos-desktop-linux-";
+    let best = page
+        .match_indices(marker)
+        .filter_map(|(i, _)| {
+            let d = page[i + marker.len()..].get(..6)?;
+            let rest = &page[i + marker.len() + 6..];
+            (d.bytes().all(|b| b.is_ascii_digit()) && rest.starts_with(".iso")).then(|| d.to_string())
+        })
+        .max()?;
+    if best != r.version {
+        *r = cachyos_release(&best);
+    }
+    Some(())
+}
+
+// ---------------------------------------------------------------- EndeavourOS
+
+fn endeavouros_release(name_stem: &str) -> DistroRelease {
+    // `name_stem` is e.g. "Titan-Nova-2026.08.15".
+    let dir = "https://mirror.moson.org/endeavouros/iso";
+    let file = format!("EndeavourOS_{name_stem}.iso");
+    DistroRelease {
+        id: "endeavouros".into(),
+        name: "EndeavourOS".into(),
+        version: name_stem.into(),
+        arch: Arch::X86_64,
+        iso_url: format!("{dir}/{file}"),
+        signature: sig(
+            &format!("{dir}/{file}.sha512sum"),
+            &format!("{dir}/{file}.sig"),
+            "8F43FC374CD4CEEA19CEE323E3D8752ACDF595A1",
+        ),
+        iso_file_name: file,
+        checksum: None,
+        unsigned_checksums_url: None,
+        size_bytes: None,
+        homepage: "https://endeavouros.com".into(),
+        summary: "Friendly Arch-based system with a simple installer and many desktops.".into(),
+    }
+}
+
+fn endeavouros() -> DistroRelease {
+    // Verified 2026-12-08 on the mirror listing and the forum download list
+    // (https://forum.endeavouros.com/t/endeavouros-download-links/81632); 3898638336 bytes.
+    let mut r = endeavouros_release("Titan-Nova-2026.08.15");
+    r.size_bytes = Some(3_898_638_336);
+    r
+}
+
+/// Newest `EndeavourOS_<Name>-<YYYY.MM.DD>.iso` that has its `.iso.sig` next to it.
+fn endeavouros_refresh(r: &mut DistroRelease, listing: &str) -> Option<()> {
+    let names: Vec<&str> = listing
+        .split(|c: char| c == '"' || c == '\'' || c == '<' || c == '>' || c.is_whitespace())
+        .filter(|t| t.starts_with("EndeavourOS_"))
+        .collect();
+    let best = names
+        .iter()
+        .filter_map(|n| n.strip_suffix(".iso"))
+        .filter(|n| names.iter().any(|m| m.strip_suffix(".iso.sig") == Some(n)))
+        .filter_map(|n| {
+            let stem = n.strip_prefix("EndeavourOS_")?;
+            let (_, date) = stem.rsplit_once('-')?;
+            let key = version_key(date)?;
+            (date.len() == 10 && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+                .then(|| (key, stem.to_string()))
+        })
+        .max()?;
+    if best.1 != r.version {
+        *r = endeavouros_release(&best.1);
+    }
+    Some(())
+}
+
+// ---------------------------------------------------------------- Manjaro
+
+fn manjaro_kde() -> DistroRelease {
+    // Verified 2026-12-08 on https://manjaro.org/products/download/x86 (Plasma edition, 26.1.0).
+    // The .iso.sig covers the image; .sha512 is an extra check. 5534201856 bytes.
+    let dir = "https://download.manjaro.org/kde/26.1.0";
+    let file = "manjaro-kde-26.1.0-260812-linux71.iso";
+    DistroRelease {
+        id: "manjaro-kde".into(),
+        name: "Manjaro KDE Plasma".into(),
+        version: "26.1.0".into(),
+        arch: Arch::X86_64,
+        iso_url: format!("{dir}/{file}"),
+        iso_file_name: file.into(),
+        checksum: None,
+        unsigned_checksums_url: None,
+        signature: sig(
+            &format!("{dir}/{file}.sha512"),
+            &format!("{dir}/{file}.sig"),
+            "3B794DE6D4320FCE594F4171279E7CF5D8D56EC8",
+        ),
+        size_bytes: Some(5_534_201_856),
+        homepage: "https://manjaro.org".into(),
+        summary: "Beginner-friendly Arch-based desktop with KDE Plasma and graphical tools.".into(),
+    }
+}
+
+// ---------------------------------------------------------------- Pop!_OS
+
+fn pop_release(build: &str) -> DistroRelease {
+    let dir = format!("https://iso.pop-os.org/26.04/amd64/generic/{build}");
+    let file = format!("pop-os_26.04_amd64_generic_{build}.iso");
+    DistroRelease {
+        id: "pop-os".into(),
+        name: "Pop!_OS".into(),
+        version: format!("26.04 (build {build})"),
+        arch: Arch::X86_64,
+        iso_url: format!("{dir}/{file}"),
+        unsigned_checksums_url: Some(format!("{dir}/SHA256SUMS")),
+        iso_file_name: file,
+        checksum: None,
+        signature: None,
+        size_bytes: None,
+        homepage: "https://system76.com/pop".into(),
+        summary: "Polished COSMIC desktop from System76; good for developers and gamers.".into(),
+    }
+}
+
+fn pop_os() -> DistroRelease {
+    // Verified 2026-12-08: https://api.pop-os.org/builds/26.04/generic?arch=amd64 (build 9,
+    // 3087007744 bytes); SHA256SUMS next to the image. Intel/AMD graphics build ("generic").
+    let mut r = pop_release("9");
+    r.size_bytes = Some(3_087_007_744);
+    r
+}
+
+fn pop_refresh(r: &mut DistroRelease, json: &str) -> Option<()> {
+    let build = json_string(json, "build")?;
+    if build.is_empty() || !build.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if r.version != format!("26.04 (build {build})") {
+        *r = pop_release(&build);
+    }
+    Some(())
+}
+
+// ---------------------------------------------------------------- Bazzite
+
+fn bazzite_kde() -> DistroRelease {
+    // Verified 2026-12-08: download.bazzite.gg (KDE image for AMD/Intel GPUs), 7907770368 bytes,
+    // with a -CHECKSUM file next to it. Bazzite signs its container images with cosign, not the ISO.
+    let dir = "https://download.bazzite.gg";
+    let file = "bazzite-stable-amd64.iso";
+    DistroRelease {
+        id: "bazzite-kde".into(),
+        name: "Bazzite (KDE Plasma)".into(),
+        version: "stable".into(),
+        arch: Arch::X86_64,
+        iso_url: format!("{dir}/{file}"),
+        iso_file_name: file.into(),
+        checksum: None,
+        unsigned_checksums_url: Some(format!("{dir}/{file}-CHECKSUM")),
+        signature: None,
+        size_bytes: Some(7_907_770_368),
+        homepage: "https://bazzite.gg".into(),
+        summary: "Ready-to-play Fedora-based gaming system with Steam; also suits handhelds.".into(),
+    }
+}
+
+// ---------------------------------------------------------------- openSUSE Tumbleweed
+
+fn opensuse_tumbleweed() -> DistroRelease {
+    // Verified 2026-12-08: https://get.opensuse.org/tumbleweed/ . The "Current" alias always
+    // points at the newest snapshot; its .sha256 is signed (.sha256.asc) and names the snapshot
+    // file, which is the only entry of the list.
+    let dir = "https://download.opensuse.org/tumbleweed/iso";
+    let file = "openSUSE-Tumbleweed-KDE-Live-x86_64-Current.iso";
+    DistroRelease {
+        id: "opensuse-tumbleweed-kde".into(),
+        name: "openSUSE Tumbleweed (KDE Live)".into(),
+        version: "rolling".into(),
+        arch: Arch::X86_64,
+        iso_url: format!("{dir}/{file}"),
+        iso_file_name: file.into(),
+        checksum: None,
+        unsigned_checksums_url: None,
+        signature: sig(
+            &format!("{dir}/{file}.sha256"),
+            &format!("{dir}/{file}.sha256.asc"),
+            "AD485664E901B867051AB15F35A2F86E29B700A4",
+        ),
+        size_bytes: None,
+        homepage: "https://get.opensuse.org/tumbleweed/".into(),
+        summary: "Rolling release with thoroughly tested updates. Live KDE image with installer.".into(),
+    }
+}
+
+// ---------------------------------------------------------------- Zorin OS
+
+fn zorin_core() -> DistroRelease {
+    // Verified 2026-12-08: https://zorin.com/os/download/18/core/ (mirror list, first entry used)
+    // and the checksum on https://help.zorin.com/docs/getting-started/check-the-integrity-of-your-copy-of-zorin-os/
+    // (Zorin OS 18.1 Core 64-bit). 3909091328 bytes. No signature is published.
+    let file = "Zorin-OS-18.1-Core-64-bit.iso";
+    DistroRelease {
+        id: "zorin-core".into(),
+        name: "Zorin OS Core".into(),
+        version: "18.1".into(),
+        arch: Arch::X86_64,
+        iso_url: format!("https://distro.ibiblio.org/zorinos/18/{file}"),
+        iso_file_name: file.into(),
+        checksum: Some(Checksum::Sha256("44649b97bd307fc4c8529205d098ebbf98575a1e1ba2ee7d7005b697af1721d5".into())),
+        unsigned_checksums_url: None,
+        signature: None,
+        size_bytes: Some(3_909_091_328),
+        homepage: "https://zorin.com/os/".into(),
+        summary: "Windows-like desktop designed to be easy for people switching from Windows.".into(),
+    }
+}
+
+// ---------------------------------------------------------------- Kubuntu
+
+fn kubuntu_release(version: &str, size: Option<u64>) -> DistroRelease {
+    let dir = format!("https://cdimage.ubuntu.com/kubuntu/releases/{version}/release");
+    let file = format!("kubuntu-{version}-desktop-amd64.iso");
+    DistroRelease {
+        id: "kubuntu-lts".into(),
+        name: "Kubuntu (LTS)".into(),
+        version: version.into(),
+        arch: Arch::X86_64,
+        iso_url: format!("{dir}/{file}"),
+        iso_file_name: file,
+        checksum: None,
+        unsigned_checksums_url: None,
+        signature: sig(&format!("{dir}/SHA256SUMS"), &format!("{dir}/SHA256SUMS.gpg"), UBUNTU_FP),
+        size_bytes: size,
+        homepage: "https://kubuntu.org".into(),
+        summary: "Ubuntu with the customisable KDE Plasma desktop and long-term support.".into(),
+    }
+}
+
+fn kubuntu_lts() -> DistroRelease {
+    // Verified 2026-12-08: https://cdimage.ubuntu.com/kubuntu/releases/26.04.1/release/ (5072990208 bytes).
+    kubuntu_release("26.04.1", Some(5_072_990_208))
+}
+
+fn kubuntu_refresh(r: &mut DistroRelease, list: &str) -> Option<()> {
+    let best = newest_between(list, "kubuntu-", "-desktop-amd64.iso")?;
+    if best != r.version {
+        *r = kubuntu_release(&best, None);
+    }
+    Some(())
+}
+
+// ---------------------------------------------------------------- elementary OS
+
+/// base64 of the decimal Unix time: the download host wants it as a path segment
+/// and accepts it for a few days.
+fn elementary_token(now_secs: u64) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let data = now_secs.to_string().into_bytes();
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |a, (i, b)| a | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn elementary_os() -> DistroRelease {
+    // Verified 2026-12-08: https://elementary.io/ (8.1, build 20260219) and the SHA-256 printed
+    // on https://elementary.io/docs/installation . 3335405568 bytes. The download host
+    // dl.elementaryos.org needs a time token in the path (see `elementary_token`).
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let file = "elementaryos-8.1-stable-amd64.20260219.iso";
+    DistroRelease {
+        id: "elementary-os".into(),
+        name: "elementary OS".into(),
+        version: "8.1".into(),
+        arch: Arch::X86_64,
+        iso_url: format!("https://dl.elementaryos.org/{}/{file}", elementary_token(now)),
+        iso_file_name: file.into(),
+        checksum: Some(Checksum::Sha256("bda93040d08c05911fb159f8150bf8f4ef2db6567ef6e2acd197cb6f395d3446".into())),
+        unsigned_checksums_url: None,
+        signature: None,
+        size_bytes: Some(3_335_405_568),
+        homepage: "https://elementary.io".into(),
+        summary: "Clean, macOS-like desktop that is simple and pleasant for everyday use.".into(),
+    }
+}
+
+// ---------------------------------------------------------------- Kali Linux
+
+fn kali_release(version: &str) -> DistroRelease {
+    let dir = "https://cdimage.kali.org/current";
+    let file = format!("kali-linux-{version}-installer-amd64.iso");
+    DistroRelease {
+        id: "kali-linux".into(),
+        name: "Kali Linux".into(),
+        version: version.into(),
+        arch: Arch::X86_64,
+        iso_url: format!("{dir}/{file}"),
+        iso_file_name: file,
+        checksum: None,
+        unsigned_checksums_url: None,
+        signature: sig(
+            &format!("{dir}/SHA256SUMS"),
+            &format!("{dir}/SHA256SUMS.gpg"),
+            "827C8569F2518CC677FECA1AED65462EC8D5E4C5",
+        ),
+        size_bytes: None,
+        homepage: "https://www.kali.org".into(),
+        summary: "Toolbox for security testing and penetration testing. Not for everyday use.".into(),
+    }
+}
+
+fn kali_linux_installer_size(mut r: DistroRelease) -> DistroRelease {
+    r.size_bytes = Some(5_047_031_808);
+    r
+}
+
+fn kali_installer() -> DistroRelease {
+    // Verified 2026-12-08: https://cdimage.kali.org/current/ (2026.3 installer, 5047031808 bytes;
+    // the live image is not offered in that directory).
+    kali_linux_installer_size(kali_release("2026.3"))
+}
+
+fn kali_refresh(r: &mut DistroRelease, list: &str) -> Option<()> {
+    let v = newest_between(list, "kali-linux-", "-installer-amd64.iso")?;
+    if v != r.version {
+        *r = kali_release(&v);
+    }
+    Some(())
+}
+
 // ---------------------------------------------------------------- helpers
+
+/// Value of the first `"key": "value"` string in a JSON text (enough for the small
+/// documents we read; the value must not contain escapes).
+fn json_string(json: &str, key: &str) -> Option<String> {
+    let after = &json[json.find(&format!("\"{key}\""))? + key.len() + 2..];
+    let after = after.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let value = &after[..after.find('"')?];
+    (!value.contains('\\')).then(|| value.to_string())
+}
 
 /// Dotted numeric version (`26.04.1`) as a comparable key.
 fn version_key(v: &str) -> Option<Vec<u32>> {
@@ -319,7 +832,7 @@ mod tests {
     #[test]
     fn ids_are_unique_and_names_nonempty() {
         let releases = all();
-        assert!(releases.len() >= 5);
+        assert!(releases.len() >= 18);
         let ids: HashSet<_> = releases.iter().map(|r| r.id.clone()).collect();
         assert_eq!(ids.len(), releases.len());
         for r in &releases {
@@ -337,6 +850,7 @@ mod tests {
                 urls.push(s.checksums_url.clone());
                 urls.push(s.signature_url.clone());
             }
+            urls.extend(r.unsigned_checksums_url.clone());
             for u in urls {
                 assert!(u.starts_with("https://"), "{}: {u}", r.id);
             }
@@ -348,7 +862,11 @@ mod tests {
     #[test]
     fn every_release_can_be_verified() {
         for r in all() {
-            let s = r.signature.as_ref().unwrap_or_else(|| panic!("{} has no signature", r.id));
+            let Some(s) = r.signature.as_ref() else {
+                // Unsigned: needs a pinned checksum or an official checksum list.
+                assert!(r.checksum.is_some() || r.unsigned_checksums_url.is_some(), "{}", r.id);
+                continue;
+            };
             assert_eq!(s.key_fingerprint.len(), 40, "{}", r.id);
             assert!(crate::openpgp::has_embedded_key(&s.key_fingerprint), "{}", r.id);
             if !crate::verify::signs_iso(s, &r) {
@@ -386,6 +904,69 @@ mod tests {
         arch_refresh(&mut r, &list).unwrap();
         assert_eq!(r.version, "2027.01.01");
         assert_eq!(r.iso_file_name, "archlinux-x86_64.iso");
+    }
+
+    #[test]
+    fn new_distro_refresh_rules() {
+        let h = "a".repeat(64);
+        let mut r = omarchy();
+        omarchy_refresh(&mut r, "{\n  \"tag_name\": \"v4.7.1\",\n  \"name\": \"x\"}").unwrap();
+        assert_eq!(r.iso_url, "https://iso.omarchy.org/omarchy-4.7.1-x86.iso");
+        assert_eq!(r.signature.as_ref().unwrap().signature_url, "https://iso.omarchy.org/omarchy-4.7.1-x86.iso.sig");
+        assert!(omarchy_refresh(&mut r, "{\"tag_name\": \"nightly\"}").is_none());
+        assert!(omarchy_refresh(&mut r, "not json").is_none());
+
+        let mut r = nixos_graphical();
+        nixos_refresh(&mut r, &format!("{h}  nixos-graphical-26.11.2000.abcdef123456-x86_64-linux.iso\n")).unwrap();
+        assert_eq!(
+            r.iso_url,
+            "https://releases.nixos.org/nixos/26.11/nixos-26.11.2000.abcdef123456/nixos-graphical-26.11.2000.abcdef123456-x86_64-linux.iso"
+        );
+        assert!(r.unsigned_checksums_url.as_ref().unwrap().ends_with(".iso.sha256"));
+        assert!(nixos_refresh(&mut r, "garbage").is_none());
+        assert!(nixos_release("x/../y").is_none());
+
+        let mut r = cachyos();
+        cachyos_refresh(&mut r, "x cachyos-desktop-linux-261123.iso y cdn/desktop/270105/cachyos-desktop-linux-270105.iso cachyos-handheld-linux-280101.iso").unwrap();
+        assert_eq!(r.version, "270105");
+        assert!(r.iso_url.ends_with("/270105/cachyos-desktop-linux-270105.iso"));
+        assert!(cachyos_refresh(&mut r, "nothing").is_none());
+
+        let mut r = endeavouros();
+        let page = "<a href=\"EndeavourOS_Titan-Nova-2026.08.15.iso\">x</a> <a href=\"EndeavourOS_Titan-Nova-2026.08.15.iso.sig\">\
+            <a href=\"EndeavourOS_Next-2027.01.02.iso\"> <a href=\"EndeavourOS_Next-2027.01.02.iso.sig\"> <a href=\"EndeavourOS_Late-2027.05.05.iso\">";
+        endeavouros_refresh(&mut r, page).unwrap();
+        assert_eq!(r.iso_file_name, "EndeavourOS_Next-2027.01.02.iso");
+        assert!(endeavouros_refresh(&mut r, "nothing").is_none());
+
+        let mut r = pop_os();
+        pop_refresh(&mut r, "{\"version\":\"26.04\",\"build\":\"12\"}").unwrap();
+        assert!(r.iso_url.ends_with("/generic/12/pop-os_26.04_amd64_generic_12.iso"));
+        assert!(r.unsigned_checksums_url.as_ref().unwrap().ends_with("/12/SHA256SUMS"));
+        assert!(pop_refresh(&mut r, "{\"build\":\"../x\"}").is_none());
+
+        let mut r = kubuntu_lts();
+        kubuntu_refresh(&mut r, &format!("{h} *kubuntu-26.04-desktop-amd64.iso\n{h} *kubuntu-26.04.2-desktop-amd64.iso\n")).unwrap();
+        assert_eq!(r.version, "26.04.2");
+
+        let mut r = kali_installer();
+        kali_refresh(&mut r, &format!("{h}  kali-linux-2026.4-installer-amd64.iso\n{h}  kali-linux-2026.4-installer-amd64.iso.torrent\n")).unwrap();
+        assert_eq!(r.iso_file_name, "kali-linux-2026.4-installer-amd64.iso");
+    }
+
+    #[test]
+    fn elementary_token_is_base64_of_the_time() {
+        assert_eq!(elementary_token(1796763109), "MTc5Njc2MzEwOQ==");
+        assert_eq!(elementary_token(1796745140), "MTc5Njc0NTE0MA==");
+        let r = elementary_os();
+        assert!(r.iso_url.ends_with(&format!("/{}", r.iso_file_name)));
+    }
+
+    #[test]
+    fn omarchy_pins_match_the_published_data() {
+        let r = omarchy();
+        assert_eq!(r.signature.as_ref().unwrap().key_fingerprint, "40DFB630FF42BCFFB047046CF0134EE680CAC571");
+        assert_eq!(r.size_bytes, Some(6_438_563_840));
     }
 
     /// Hits the official sites to refresh versions. Run with `cargo test -- --ignored`.

@@ -24,6 +24,20 @@ pub(crate) fn find_checksum(text: &str, file_name: &str) -> Option<Checksum> {
     parse_checksum_list(text).into_iter().find(|(f, _)| f == file_name).map(|(_, c)| c)
 }
 
+/// Like `find_checksum`, but also accepts a file that holds just one hex digest
+/// (optionally followed by a file name that is not checked).
+pub(crate) fn find_checksum_or_bare(text: &str, file_name: &str) -> Option<Checksum> {
+    if let Some(c) = find_checksum(text, file_name) {
+        return Some(c);
+    }
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    make_checksum(first)
+}
+
 fn parse_line(line: &str) -> Option<(String, Checksum)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') || line.starts_with("-----") {
