@@ -152,6 +152,10 @@ pub(crate) struct App {
     boot_menu: BootMenuState,
     restore: RestoreState,
     restore_confirmed: bool,
+
+    // Administrator rights
+    switch_real_open: bool,
+    elevate_note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +190,10 @@ pub(crate) enum Message {
     RunRestore,
     Restored(Result<Vec<MissingEntry>, AppError>),
     SetTheme(theme::ThemeKind),
+    /// Restart with administrator rights; `real` also starts in real mode.
+    Elevate { real: bool },
+    ToggleSwitchReal(bool),
+    Elevated(Result<crate::elevate::Outcome, AppError>),
 }
 
 impl App {
@@ -216,6 +224,8 @@ impl App {
             boot_menu: BootMenuState::Checking,
             restore: RestoreState::Idle,
             restore_confirmed: false,
+            switch_real_open: false,
+            elevate_note: None,
         };
         let task = Task::batch([app.load_catalog(), app.check_boot_menu()]);
         (app, task)
@@ -449,6 +459,29 @@ impl App {
                     return self.check_boot_menu();
                 }
             }
+            Message::ToggleSwitchReal(open) => self.switch_real_open = open,
+            Message::Elevate { real } => {
+                self.elevate_note = None;
+                self.switch_real_open = false;
+                // Stay in real mode when it is already on.
+                let real = real || self.services.mode == ExecutionMode::Real;
+                return Task::perform(
+                    blocking(move || Ok(crate::elevate::relaunch_elevated(real))),
+                    Message::Elevated,
+                );
+            }
+            Message::Elevated(result) => match result {
+                Ok(crate::elevate::Outcome::Started) => return iced::exit(),
+                Ok(crate::elevate::Outcome::Cancelled) => {
+                    self.elevate_note = Some(
+                        "No problem, nothing was changed. NoFlash stays open without administrator rights.".into(),
+                    );
+                }
+                Ok(crate::elevate::Outcome::Failed(e)) => {
+                    self.elevate_note = Some(format!("Windows could not restart NoFlash as administrator: {e}"));
+                }
+                Err(e) => self.elevate_note = Some(e.message),
+            },
             Message::SetTheme(kind) => {
                 self.theme_kind = kind;
                 theme::set(kind);
@@ -500,7 +533,7 @@ impl App {
         .spacing(theme::S3)
         .align_y(Center);
         if self.services.mode == ExecutionMode::DryRun {
-            header = header.push(widgets::badge("Dry run: nothing on your disk will change", theme::warn()));
+            header = header.push(widgets::badge("Practice mode: nothing on your disk changes", theme::warn()));
         }
         let mut switcher = row![].spacing(theme::S1).align_y(Center);
         for kind in theme::ThemeKind::ALL {

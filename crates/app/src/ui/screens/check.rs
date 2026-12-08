@@ -3,7 +3,9 @@
 use iced::widget::{button, column, container, row, text, Space};
 use iced::{Center, Color, Element, Fill};
 
-use crate::ui::checks::{can_continue, Status};
+use noflash_core::ExecutionMode;
+
+use crate::ui::checks::{can_continue, needs_admin, Status};
 use crate::ui::{theme, widgets, App, Message, Screen};
 
 fn style_of(status: Status) -> (&'static str, Color) {
@@ -64,6 +66,46 @@ pub fn view(app: &App) -> Element<'_, Message> {
             "Fix the items marked Blocked, then run the check again, or go back and choose another image.",
             theme::bad(),
         ));
+    }
+    if let Some(note) = &app.elevate_note {
+        page = page.push(widgets::notice::<Message>("Administrator rights", note.as_str(), theme::warn()));
+    }
+    let needs_admin = app.checks.as_ref().is_some_and(|c| needs_admin(c));
+    if needs_admin {
+        page = page.push(
+            button("Restart as administrator")
+                .style(theme::primary)
+                .padding([8, 18])
+                .on_press(Message::Elevate { real: false }),
+        );
+    }
+    if app.services.mode == ExecutionMode::DryRun {
+        let mut practice = column![
+            text("Practice mode: nothing on your disk changes").size(14).font(theme::semibold()),
+        ]
+        .spacing(10);
+        if app.switch_real_open {
+            practice = practice.push(widgets::notice::<Message>(
+                "Switch to real mode?",
+                "Real mode will shrink your C: drive and write a new boot entry. NoFlash asks for administrator rights and restarts. Back up your files first.",
+                theme::bad(),
+            ));
+            practice = practice.push(
+                row![
+                    button("Cancel").style(theme::secondary).padding([8, 16]).on_press(Message::ToggleSwitchReal(false)),
+                    button("Restart in real mode").style(theme::danger).padding([8, 16]).on_press(Message::Elevate { real: true }),
+                ]
+                .spacing(10),
+            );
+        } else {
+            practice = practice.push(
+                button("Switch to real mode")
+                    .style(theme::secondary)
+                    .padding([8, 16])
+                    .on_press(Message::ToggleSwitchReal(true)),
+            );
+        }
+        page = page.push(widgets::card(practice));
     }
     page.push(
         row![

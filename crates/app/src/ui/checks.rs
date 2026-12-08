@@ -47,11 +47,32 @@ pub fn can_continue(items: &[CheckItem]) -> bool {
     !items.is_empty() && items.iter().all(|i| i.status != Status::Fail)
 }
 
+/// True when the administrator check failed (real mode without rights).
+pub fn needs_admin(items: &[CheckItem]) -> bool {
+    items.iter().any(|i| i.title == "Administrator rights" && i.status == Status::Fail)
+}
+
 const FAT32_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 const SPACE_MARGIN: u64 = 512 * 1024 * 1024;
 
 pub fn run(s: &Services, iso: &IsoImage) -> Vec<CheckItem> {
     let mut items = Vec::new();
+
+    items.push(if crate::elevate::is_elevated() {
+        CheckItem::new("Administrator rights", Status::Pass, "NoFlash runs with administrator rights.")
+    } else if s.mode == noflash_core::ExecutionMode::Real {
+        CheckItem::new(
+            "Administrator rights",
+            Status::Fail,
+            "Real mode changes disks and the boot menu, which needs administrator rights.",
+        )
+    } else {
+        CheckItem::new(
+            "Administrator rights",
+            Status::Warn,
+            "Not needed for practice mode. Real mode needs administrator rights.",
+        )
+    });
 
     items.push(match s.boot.is_uefi() {
         Ok(true) => CheckItem::new("UEFI boot mode", Status::Pass, "This computer starts in UEFI mode, which NoFlash needs."),
