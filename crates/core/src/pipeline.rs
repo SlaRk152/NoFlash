@@ -38,7 +38,7 @@ pub fn run_install(
 
     let finish = || -> Result<BootEntry> {
         cancel.check()?;
-        services.iso.extract(&plan.iso, &partition.mount_path, progress, cancel)?;
+        services.iso.extract(&plan.iso, &partition.mount_path, partition.mode, progress, cancel)?;
         cancel.check()?;
         progress.report(ProgressEvent::new(Stage::ConfiguringBoot));
         services.boot.boot_once(&partition, "NoFlash installer", plan.mode)

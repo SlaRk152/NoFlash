@@ -50,6 +50,14 @@ pub struct PreparedPartition {
     /// GPT partition GUID, needed to point a boot entry at it.
     pub partition_guid: Option<String>,
     pub label: String,
+    /// Start of the partition on the disk, in bytes.
+    pub offset_bytes: u64,
+    pub size_bytes: u64,
+    /// Logical sector size of the disk (usually 512).
+    pub sector_size: u32,
+    /// The mode the partition was prepared in. In `DryRun` nothing exists on
+    /// disk, and later steps (extract, boot) must not write anything either.
+    pub mode: ExecutionMode,
 }
 
 /// Prepares space for the installer. Every method must honour `ExecutionMode::DryRun`.

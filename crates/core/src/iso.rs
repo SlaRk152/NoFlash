@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::progress::{CancelToken, ProgressSink};
-use crate::Result;
+use crate::{ExecutionMode, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsoKind {
@@ -29,10 +29,12 @@ pub trait IsoExtractor: Send + Sync {
     fn inspect(&self, path: &Path) -> Result<IsoImage>;
 
     /// Copies every file of the image into `target_root` (the new partition).
+    /// In `DryRun` it reads the image and reports progress but writes nothing.
     fn extract(
         &self,
         iso: &IsoImage,
         target_root: &Path,
+        mode: ExecutionMode,
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<()>;

@@ -1,0 +1,129 @@
+//! Screen 3: before and after, and the confirmation.
+
+use iced::widget::{button, checkbox, column, row, text, Space};
+use iced::{Element, Fill};
+use noflash_core::disk::{InstallPlan, PartitionStyle};
+use noflash_core::ExecutionMode;
+
+use crate::ui::util::format_bytes;
+use crate::ui::widgets::{self, Segment};
+use crate::ui::{theme, App, Loadable, Message, Screen};
+
+pub fn view(app: &App) -> Element<'_, Message> {
+    let back = button("Back").style(button::secondary).on_press(Message::Go(Screen::Check));
+    match &app.plan {
+        Loadable::Loading => column![
+            widgets::card(column![
+                widgets::heading("Review", "Preparing the plan..."),
+            ]),
+            row![back],
+        ]
+        .spacing(16)
+        .into(),
+        Loadable::Failed(e) => column![
+            widgets::notice::<Message>(
+                if e.not_available { "The plan is not available yet" } else { "NoFlash could not make a plan" },
+                if e.not_available {
+                    format!("{} Nothing was changed. This part of NoFlash is still under construction.", e.message)
+                } else {
+                    e.message.clone()
+                },
+                if e.not_available { theme::WARN } else { theme::BAD },
+            ),
+            row![back],
+        ]
+        .spacing(16)
+        .into(),
+        Loadable::Ready(plan) => plan_view(app, plan, back.into()),
+    }
+}
+
+fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>) -> Element<'a, Message> {
+    let v = &plan.source_volume;
+    let drive = v.drive_letter.map(|c| format!("{c}:")).unwrap_or_else(|| "System drive".into());
+    let used = v.size_bytes.saturating_sub(v.free_bytes);
+    let new = plan.new_partition_bytes.min(v.free_bytes);
+    let dry = plan.mode == ExecutionMode::DryRun;
+
+    let before = widgets::partition_bar(
+        "Before",
+        &[
+            Segment { label: format!("{drive} used"), bytes: used, color: theme::ACCENT },
+            Segment { label: format!("{drive} free"), bytes: v.free_bytes, color: theme::NEUTRAL },
+        ],
+    );
+    let after = widgets::partition_bar(
+        "After",
+        &[
+            Segment { label: format!("{drive} used"), bytes: used, color: theme::ACCENT },
+            Segment { label: format!("{drive} free"), bytes: v.free_bytes - new, color: theme::NEUTRAL },
+            Segment { label: format!("{} (new)", plan.label), bytes: new, color: theme::GOOD },
+        ],
+    );
+
+    let style = match plan.partition_style {
+        PartitionStyle::Gpt => "GPT",
+        PartitionStyle::Mbr => "MBR",
+    };
+    let iso_name = plan.iso.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let changes = [
+        format!(
+            "Shrink {drive} by {}, from {} to {}.",
+            format_bytes(plan.new_partition_bytes),
+            format_bytes(v.size_bytes),
+            format_bytes(v.size_bytes.saturating_sub(plan.new_partition_bytes))
+        ),
+        format!(
+            "Create a new {} FAT32 partition named {} on disk {} ({style}).",
+            format_bytes(plan.new_partition_bytes),
+            plan.label,
+            v.disk_number
+        ),
+        format!("Copy the contents of {iso_name} onto that partition."),
+        "Add a one-time UEFI boot entry and tell the firmware to use it for the next restart only.".to_string(),
+    ];
+    let mut change_list = column![text("Exactly what will change").size(16)].spacing(6);
+    for (i, c) in changes.into_iter().enumerate() {
+        change_list = change_list.push(text(format!("{}.  {c}", i + 1)).size(14));
+    }
+
+    let mut page = column![
+        widgets::card(
+            column![
+                widgets::heading("Review the plan", "Check this carefully. Nothing happens until you press the button below."),
+                before,
+                after,
+            ]
+            .spacing(16)
+        ),
+        widgets::card(change_list),
+        widgets::card(
+            column![
+                text("What stays the same").size(16),
+                text("The next restart starts the installer once. After that, the computer starts Windows as usual: Windows stays the default and your files are not touched. You can undo everything with Clean up.").size(14),
+            ]
+            .spacing(6)
+        ),
+    ]
+    .spacing(16);
+
+    if dry {
+        page = page.push(widgets::notice::<Message>(
+            "Dry run",
+            "Nothing on your disk will change. NoFlash will only walk through the steps.",
+            theme::WARN,
+        ));
+    }
+
+    let start_label = if dry { "Start dry run" } else { "Start install" };
+    page.push(checkbox(app.confirmed).label("I have reviewed the plan and want to continue.").on_toggle(Message::ToggleConfirm))
+        .push(
+            row![
+                back,
+                Space::new().width(Fill),
+                button(start_label).padding([8, 22]).on_press_maybe(app.confirmed.then_some(Message::StartInstall)),
+            ]
+            .spacing(10),
+        )
+        .into()
+}

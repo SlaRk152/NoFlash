@@ -1,54 +1,405 @@
 //! The iced user interface. English only.
 //! Owner: UI agent. Touch only files under `crates/app/src/ui/`.
 
-use iced::widget::{button, column, container, text};
-use iced::{Center, Element, Fill};
+mod checks;
+mod screens;
+mod services_ref;
+mod theme;
+mod util;
+mod widgets;
+mod worker;
+
+use std::path::PathBuf;
+
+use iced::widget::{button, column, container, row, scrollable, text, Space};
+use iced::{Center, Element, Fill, Task, Theme};
+use noflash_core::boot::BootEntry;
+use noflash_core::disk::{InstallPlan, PreparedPartition};
+use noflash_core::distro::DistroRelease;
+use noflash_core::iso::IsoImage;
+use noflash_core::progress::{CancelToken, ProgressEvent};
+use noflash_core::ExecutionMode;
 
 use crate::services::AppServices;
+use services_ref::Services;
+use util::{blocking, AppError};
+use worker::{Job, JobEvent, JobOutput};
 
 pub fn run(services: AppServices) -> iced::Result {
-    iced::application(move || App::new(services.clone()), App::update, App::view)
+    iced::application(move || App::new(services.clone().into()), App::update, App::view)
         .title("NoFlash")
-        .window_size((900.0, 600.0))
+        .theme(|_: &App| -> Theme { theme::app_theme() })
+        .window_size((980.0, 720.0))
         .run()
 }
 
-struct App {
-    services: AppServices,
-    status: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Screen {
+    Source,
+    Check,
+    Review,
+    Progress,
+    Done,
+    Cleanup,
+}
+
+impl Screen {
+    fn step(self) -> usize {
+        match self {
+            Screen::Source | Screen::Cleanup => 0,
+            Screen::Check => 1,
+            Screen::Review => 2,
+            Screen::Progress => 3,
+            Screen::Done => 4,
+        }
+    }
+}
+
+pub(crate) enum Loadable<T> {
+    Loading,
+    Ready(T),
+    Failed(AppError),
+}
+
+pub(crate) struct Running {
+    pub title: String,
+    pub stages: &'static [noflash_core::progress::Stage],
+    pub cancel: CancelToken,
+    pub last: Option<ProgressEvent>,
+    pub cancelling: bool,
+}
+
+pub(crate) enum DoneState {
+    Installed,
+    Failed { error: AppError, back: Screen },
+}
+
+pub(crate) enum CleanupState {
+    Idle,
+    Working,
+    Finished(Result<(), AppError>),
+}
+
+/// What an install left behind, kept so it can be undone.
+#[derive(Clone)]
+pub(crate) struct Leftovers {
+    pub partition: PreparedPartition,
+    pub entry: BootEntry,
+}
+
+pub(crate) struct App {
+    services: Services,
+    screen: Screen,
+
+    // Source
+    catalog: Loadable<Vec<DistroRelease>>,
+    path_input: String,
+    inspecting: bool,
+    source_error: Option<AppError>,
+
+    // Check
+    iso: Option<IsoImage>,
+    checks: Option<Vec<checks::CheckItem>>,
+
+    // Review
+    plan: Loadable<InstallPlan>,
+    confirmed: bool,
+
+    // Progress / Done
+    running: Option<Running>,
+    done: Option<DoneState>,
+
+    // Cleanup
+    leftovers: Option<Leftovers>,
+    cleanup: CleanupState,
+    cleanup_confirmed: bool,
+    cleanup_return: Screen,
 }
 
 #[derive(Debug, Clone)]
-enum Message {
-    LoadCatalog,
+pub(crate) enum Message {
+    CatalogLoaded(Result<Vec<DistroRelease>, AppError>),
+    RetryCatalog,
+    PathChanged(String),
+    Browse,
+    Browsed(Option<PathBuf>),
+    UsePath,
+    Inspected(Result<IsoImage, AppError>),
+    Download(usize),
+    ChecksDone(Result<Vec<checks::CheckItem>, AppError>),
+    RerunChecks,
+    PlanLoaded(Result<InstallPlan, AppError>),
+    ToggleConfirm(bool),
+    StartInstall,
+    Job(JobEvent),
+    CancelJob,
+    Go(Screen),
+    OpenCleanup,
+    ToggleCleanupConfirm(bool),
+    RunCleanup,
+    CleanupDone(Result<(), AppError>),
+    StartOver,
 }
 
 impl App {
-    fn new(services: AppServices) -> Self {
-        Self { services, status: "Choose an ISO image or download a Linux distribution.".into() }
+    fn new(services: Services) -> (Self, Task<Message>) {
+        let app = Self {
+            services,
+            screen: Screen::Source,
+            catalog: Loadable::Loading,
+            path_input: String::new(),
+            inspecting: false,
+            source_error: None,
+            iso: None,
+            checks: None,
+            plan: Loadable::Loading,
+            confirmed: false,
+            running: None,
+            done: None,
+            leftovers: None,
+            cleanup: CleanupState::Idle,
+            cleanup_confirmed: false,
+            cleanup_return: Screen::Source,
+        };
+        let task = app.load_catalog();
+        (app, task)
     }
 
-    fn update(&mut self, message: Message) {
+    fn load_catalog(&self) -> Task<Message> {
+        let s = self.services.clone();
+        Task::perform(blocking(move || s.catalog.releases()), Message::CatalogLoaded)
+    }
+
+    fn run_checks(&mut self) -> Task<Message> {
+        let Some(iso) = self.iso.clone() else { return Task::none() };
+        self.checks = None;
+        let s = self.services.clone();
+        Task::perform(blocking(move || Ok(checks::run(&s, &iso))), Message::ChecksDone)
+    }
+
+    fn start_job(&mut self, job: Job, title: String) -> Task<Message> {
+        let cancel = CancelToken::new();
+        self.running = Some(Running {
+            title,
+            stages: job.stages(),
+            cancel: cancel.clone(),
+            last: None,
+            cancelling: false,
+        });
+        self.screen = Screen::Progress;
+        let rx = worker::start(self.services.clone(), job, cancel);
+        Task::run(rx, Message::Job)
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::LoadCatalog => {
-                self.status = match self.services.catalog.releases() {
-                    Ok(list) => format!("{} distributions available.", list.len()),
-                    Err(err) => format!("Error: {err}"),
+            Message::CatalogLoaded(result) => {
+                self.catalog = match result {
+                    // Windows images are never offered for download.
+                    Ok(list) => Loadable::Ready(
+                        list.into_iter().filter(|r| screens::source::is_offerable(r)).collect(),
+                    ),
+                    Err(e) => Loadable::Failed(e),
                 };
             }
+            Message::RetryCatalog => {
+                self.catalog = Loadable::Loading;
+                return self.load_catalog();
+            }
+            Message::PathChanged(p) => self.path_input = p,
+            Message::Browse => {
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Choose an ISO image")
+                            .add_filter("ISO image", &["iso"])
+                            .pick_file()
+                            .await
+                            .map(|f| f.path().to_path_buf())
+                    },
+                    Message::Browsed,
+                );
+            }
+            Message::Browsed(Some(path)) => {
+                self.path_input = path.display().to_string();
+                return self.update(Message::UsePath);
+            }
+            Message::Browsed(None) => {}
+            Message::UsePath => {
+                let path = self.path_input.trim().trim_matches('"').to_string();
+                if path.is_empty() {
+                    self.source_error = Some(AppError::internal("Enter the path of an ISO file or use Browse."));
+                    return Task::none();
+                }
+                self.source_error = None;
+                self.inspecting = true;
+                let s = self.services.clone();
+                return Task::perform(blocking(move || s.iso.inspect(path.as_ref())), Message::Inspected);
+            }
+            Message::Inspected(result) => {
+                self.inspecting = false;
+                match result {
+                    Ok(iso) => return self.accept_iso(iso),
+                    Err(e) => self.source_error = Some(e),
+                }
+            }
+            Message::Download(index) => {
+                if let Loadable::Ready(list) = &self.catalog {
+                    if let Some(release) = list.get(index).cloned() {
+                        self.source_error = None;
+                        let title = format!("Downloading {} {}", release.name, release.version);
+                        return self.start_job(Job::Download(release), title);
+                    }
+                }
+            }
+            Message::ChecksDone(result) => match result {
+                Ok(items) => self.checks = Some(items),
+                Err(e) => {
+                    self.checks = Some(vec![checks::CheckItem {
+                        title: "System check",
+                        status: checks::Status::Unknown,
+                        detail: e.message,
+                    }])
+                }
+            },
+            Message::RerunChecks => return self.run_checks(),
+            Message::PlanLoaded(result) => {
+                self.plan = match result {
+                    Ok(plan) => Loadable::Ready(plan),
+                    Err(e) => Loadable::Failed(e),
+                };
+            }
+            Message::ToggleConfirm(v) => self.confirmed = v,
+            Message::StartInstall => {
+                if let (true, Loadable::Ready(plan)) = (self.confirmed, &self.plan) {
+                    let plan = plan.clone();
+                    let title = if plan.mode == ExecutionMode::DryRun {
+                        "Dry run: nothing on your disk changes"
+                    } else {
+                        "Installing"
+                    };
+                    return self.start_job(Job::Install(Box::new(plan)), title.into());
+                }
+            }
+            Message::Job(JobEvent::Progress(event)) => {
+                if let Some(r) = &mut self.running {
+                    r.last = Some(event);
+                }
+            }
+            Message::Job(JobEvent::Finished(result)) => {
+                let was_download = self.running.as_ref().is_some_and(|r| r.stages.len() == 3);
+                self.running = None;
+                match result {
+                    Ok(JobOutput::Downloaded(iso)) => return self.accept_iso(iso),
+                    Ok(JobOutput::Installed(outcome)) => {
+                        self.leftovers =
+                            Some(Leftovers { partition: outcome.partition, entry: outcome.boot_entry });
+                        self.done = Some(DoneState::Installed);
+                        self.screen = Screen::Done;
+                    }
+                    Err(error) => {
+                        if was_download {
+                            self.source_error = Some(error);
+                            self.screen = Screen::Source;
+                        } else {
+                            self.done = Some(DoneState::Failed { error, back: Screen::Review });
+                            self.screen = Screen::Done;
+                        }
+                    }
+                }
+            }
+            Message::CancelJob => {
+                if let Some(r) = &mut self.running {
+                    r.cancel.cancel();
+                    r.cancelling = true;
+                }
+            }
+            Message::Go(screen) => return self.go(screen),
+            Message::OpenCleanup => {
+                self.cleanup_return = if self.screen == Screen::Cleanup { self.cleanup_return } else { self.screen };
+                self.cleanup = CleanupState::Idle;
+                self.cleanup_confirmed = false;
+                self.screen = Screen::Cleanup;
+            }
+            Message::ToggleCleanupConfirm(v) => self.cleanup_confirmed = v,
+            Message::RunCleanup => {
+                if let (true, Some(l)) = (self.cleanup_confirmed, self.leftovers.clone()) {
+                    self.cleanup = CleanupState::Working;
+                    let s = self.services.clone();
+                    return Task::perform(
+                        blocking(move || {
+                            // The boot entry goes first so the firmware never points at a missing partition.
+                            s.boot.remove_entry(&l.entry, s.mode)?;
+                            s.disk.remove(&l.partition, s.mode)
+                        }),
+                        Message::CleanupDone,
+                    );
+                }
+            }
+            Message::CleanupDone(result) => {
+                if result.is_ok() {
+                    self.leftovers = None;
+                }
+                self.cleanup_confirmed = false;
+                self.cleanup = CleanupState::Finished(result);
+            }
+            Message::StartOver => {
+                self.iso = None;
+                self.checks = None;
+                self.done = None;
+                self.confirmed = false;
+                self.plan = Loadable::Loading;
+                self.source_error = None;
+                self.screen = Screen::Source;
+            }
         }
+        Task::none()
+    }
+
+    fn accept_iso(&mut self, iso: IsoImage) -> Task<Message> {
+        self.iso = Some(iso);
+        self.screen = Screen::Check;
+        self.run_checks()
+    }
+
+    fn go(&mut self, screen: Screen) -> Task<Message> {
+        self.screen = screen;
+        if screen == Screen::Review {
+            self.confirmed = false;
+            self.plan = Loadable::Loading;
+            if let Some(iso) = self.iso.clone() {
+                let s = self.services.clone();
+                return Task::perform(blocking(move || s.disk.plan(&iso, s.mode)), Message::PlanLoaded);
+            }
+        }
+        Task::none()
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let content = column![
-            text("NoFlash").size(36),
-            text("Install Linux without a USB stick.").size(18),
-            text(&self.status),
-            button("Show distributions").on_press(Message::LoadCatalog),
-        ]
-        .spacing(16)
-        .align_x(Center);
+        let mut header = row![text("NoFlash").size(26), Space::new().width(Fill)].spacing(12).align_y(Center);
+        if self.services.mode == ExecutionMode::DryRun {
+            header = header.push(widgets::badge("Dry run: nothing on your disk will change", theme::WARN));
+        }
+        if self.screen != Screen::Progress && self.screen != Screen::Cleanup {
+            header = header.push(button(text("Clean up").size(14)).style(button::text).on_press(Message::OpenCleanup));
+        }
 
-        container(content).center(Fill).into()
+        let body = match self.screen {
+            Screen::Source => screens::source::view(self),
+            Screen::Check => screens::check::view(self),
+            Screen::Review => screens::review::view(self),
+            Screen::Progress => screens::progress::view(self),
+            Screen::Done => screens::done::view(self),
+            Screen::Cleanup => screens::cleanup::view(self),
+        };
+
+        let page = column![
+            header,
+            container(widgets::step_indicator(self.screen.step())).center_x(Fill),
+            scrollable(container(body).padding([0, 6])).height(Fill),
+        ]
+        .spacing(18)
+        .padding(24);
+        container(page).width(Fill).height(Fill).into()
     }
 }

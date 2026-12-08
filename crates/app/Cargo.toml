@@ -16,3 +16,4 @@ noflash-downloader.workspace = true
 noflash-disk.workspace = true
 noflash-boot.workspace = true
 iced.workspace = true
+rfd = "0.17.2"

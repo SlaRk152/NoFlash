@@ -29,6 +29,10 @@ fn partition() -> PreparedPartition {
         mount_path: PathBuf::from("X:\\"),
         partition_guid: None,
         label: "NOFLASH".into(),
+        offset_bytes: 1 << 30,
+        size_bytes: 1 << 30,
+        sector_size: 512,
+        mode: ExecutionMode::DryRun,
     }
 }
 
@@ -53,7 +57,7 @@ impl IsoExtractor for FakeIso<'_> {
     fn inspect(&self, _: &Path) -> Result<IsoImage> {
         unreachable!()
     }
-    fn extract(&self, _: &IsoImage, _: &Path, _: &dyn ProgressSink, _: &CancelToken) -> Result<()> {
+    fn extract(&self, _: &IsoImage, _: &Path, _: ExecutionMode, _: &dyn ProgressSink, _: &CancelToken) -> Result<()> {
         self.0.push("extract");
         if self.1 { Err(Error::InvalidIso("broken".into())) } else { Ok(()) }
     }

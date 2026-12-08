@@ -30,7 +30,7 @@ impl AppServices {
             verifier: Arc::new(noflash_downloader::ChecksumVerifier),
             disk: Arc::new(noflash_disk::WindowsDiskManager),
             iso: Arc::new(noflash_disk::IsoUnpacker),
-            boot: Arc::new(noflash_boot::UefiBootManager),
+            boot: Arc::new(noflash_boot::UefiBootManager::default()),
             mode: ExecutionMode::DryRun,
         }
     }

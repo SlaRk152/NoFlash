@@ -7,6 +7,9 @@
 //! - a failed step leaves the disk as it was, or says exactly what is left.
 
 pub mod iso;
+pub mod iso9660;
+mod ps;
+pub mod sizing;
 pub mod windows;
 
 pub use iso::IsoUnpacker;

@@ -1,0 +1,173 @@
+//! The system check: turns answers from the core services into plain-English items.
+
+use noflash_core::boot::SecureBootState;
+use noflash_core::iso::{IsoImage, IsoKind};
+use noflash_core::Error;
+
+use super::services_ref::Services;
+use super::util::{describe_error, format_bytes};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Pass,
+    Warn,
+    Fail,
+    Unknown,
+    /// The module behind this check is not implemented yet.
+    NotAvailable,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckItem {
+    pub title: &'static str,
+    pub status: Status,
+    pub detail: String,
+}
+
+impl CheckItem {
+    fn new(title: &'static str, status: Status, detail: impl Into<String>) -> Self {
+        Self { title, status, detail: detail.into() }
+    }
+
+    /// Maps an error from a service into an item.
+    fn from_error(title: &'static str, err: &Error) -> Self {
+        match err {
+            Error::NotImplemented(_) => Self::new(
+                title,
+                Status::NotAvailable,
+                "Not available yet. This check is not part of this build, so NoFlash cannot tell.",
+            ),
+            other => Self::new(title, Status::Unknown, describe_error(other)),
+        }
+    }
+}
+
+/// True when nothing blocks the install.
+pub fn can_continue(items: &[CheckItem]) -> bool {
+    !items.is_empty() && items.iter().all(|i| i.status != Status::Fail)
+}
+
+const FAT32_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+const SPACE_MARGIN: u64 = 512 * 1024 * 1024;
+
+pub fn run(s: &Services, iso: &IsoImage) -> Vec<CheckItem> {
+    let mut items = Vec::new();
+
+    items.push(match s.boot.is_uefi() {
+        Ok(true) => CheckItem::new("UEFI boot mode", Status::Pass, "This computer starts in UEFI mode, which NoFlash needs."),
+        Ok(false) => CheckItem::new(
+            "UEFI boot mode",
+            Status::Fail,
+            "This computer starts in legacy BIOS mode. NoFlash can only set a one-time UEFI boot entry.",
+        ),
+        Err(e) => CheckItem::from_error("UEFI boot mode", &e),
+    });
+
+    items.push(match s.boot.secure_boot() {
+        Ok(SecureBootState::Off) => CheckItem::new("Secure Boot", Status::Pass, "Secure Boot is off, any installer can start."),
+        Ok(SecureBootState::On) => CheckItem::new(
+            "Secure Boot",
+            Status::Warn,
+            "Secure Boot is on. Most mainstream Linux installers support it, but some will refuse to start. You can turn it off in firmware settings if that happens.",
+        ),
+        Ok(SecureBootState::Unknown) => CheckItem::new(
+            "Secure Boot",
+            Status::Unknown,
+            "NoFlash could not read the Secure Boot state. The installer may or may not start.",
+        ),
+        Err(e) => CheckItem::from_error("Secure Boot", &e),
+    });
+
+    match s.disk.system_volume() {
+        Ok(v) => {
+            let name = v.drive_letter.map(|c| format!("{c}:")).unwrap_or_else(|| "System drive".into());
+            let fs = v.filesystem.clone().unwrap_or_else(|| "unknown file system".into());
+            let fs_status = if fs.eq_ignore_ascii_case("ntfs") { Status::Pass } else { Status::Warn };
+            items.push(CheckItem::new(
+                "System drive",
+                fs_status,
+                format!(
+                    "Windows runs from {name} ({fs}), {} in total, {} free. NoFlash shrinks this drive to make room.",
+                    format_bytes(v.size_bytes),
+                    format_bytes(v.free_bytes)
+                ),
+            ));
+            items.push(if v.bitlocker_on {
+                CheckItem::new(
+                    "BitLocker",
+                    Status::Fail,
+                    "BitLocker is on for the system drive. Suspend or turn it off in Windows first, then run the check again.",
+                )
+            } else {
+                CheckItem::new("BitLocker", Status::Pass, "The system drive is not encrypted with BitLocker.")
+            });
+            let available = v.max_shrink_bytes.unwrap_or(v.free_bytes);
+            let needed = iso.size_bytes + SPACE_MARGIN;
+            items.push(if available >= needed {
+                CheckItem::new(
+                    "Free space",
+                    Status::Pass,
+                    format!("Windows can free {} and the installer needs about {}.", format_bytes(available), format_bytes(needed)),
+                )
+            } else {
+                CheckItem::new(
+                    "Free space",
+                    Status::Fail,
+                    format!(
+                        "Windows can free only {}, but about {} is needed. Delete files or run Disk Cleanup, then check again.",
+                        format_bytes(available),
+                        format_bytes(needed)
+                    ),
+                )
+            });
+        }
+        Err(e) => {
+            items.push(CheckItem::from_error("System drive", &e));
+            items.push(CheckItem::from_error("BitLocker", &e));
+            items.push(CheckItem::from_error("Free space", &e));
+        }
+    }
+
+    items.push(match iso.kind {
+        IsoKind::Linux => CheckItem::new("Image type", Status::Pass, "This looks like a Linux installer image."),
+        IsoKind::Windows => CheckItem::new(
+            "Image type",
+            Status::Warn,
+            "This looks like a Windows image. It can work as a source, but Windows images often hold a file over 4 GiB.",
+        ),
+        IsoKind::Unknown => CheckItem::new(
+            "Image type",
+            Status::Warn,
+            "NoFlash does not recognise this image. It may still work if it can start in UEFI mode.",
+        ),
+    });
+
+    items.push(if iso.uefi_bootable {
+        CheckItem::new("Image is UEFI-bootable", Status::Pass, "The image contains a UEFI boot loader (EFI/BOOT/BOOTX64.EFI).")
+    } else {
+        CheckItem::new(
+            "Image is UEFI-bootable",
+            Status::Fail,
+            "The image has no UEFI boot loader, so the firmware could not start it from the new partition.",
+        )
+    });
+
+    items.push(if iso.largest_file_bytes < FAT32_LIMIT {
+        CheckItem::new(
+            "Fits on FAT32",
+            Status::Pass,
+            format!("The largest file is {}, below the 4 GiB limit of FAT32.", format_bytes(iso.largest_file_bytes)),
+        )
+    } else {
+        CheckItem::new(
+            "Fits on FAT32",
+            Status::Fail,
+            format!(
+                "The image holds a file of {}. FAT32, which UEFI firmware can read, cannot store files of 4 GiB or more.",
+                format_bytes(iso.largest_file_bytes)
+            ),
+        )
+    });
+
+    items
+}
