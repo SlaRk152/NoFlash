@@ -1,0 +1,18 @@
+[package]
+name = "noflash"
+description = "Boot a Linux installer without a USB stick"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "noflash"
+path = "src/main.rs"
+
+[dependencies]
+noflash-core.workspace = true
+noflash-downloader.workspace = true
+noflash-disk.workspace = true
+noflash-boot.workspace = true
+iced.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "noflash-boot"
+description = "UEFI boot entries and BootNext"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+noflash-core.workspace = true

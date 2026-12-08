@@ -1,0 +1,10 @@
+[package]
+name = "noflash-downloader"
+description = "Catalog of Linux distributions, ISO download and verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+noflash-core.workspace = true

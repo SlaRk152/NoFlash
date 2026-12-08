@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/downloader",
+    "crates/disk",
+    "crates/boot",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+noflash-core = { path = "crates/core" }
+noflash-downloader = { path = "crates/downloader" }
+noflash-disk = { path = "crates/disk" }
+noflash-boot = { path = "crates/boot" }
+thiserror = "2"
+iced = "0.14"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
