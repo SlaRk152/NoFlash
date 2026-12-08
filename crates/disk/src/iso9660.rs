@@ -72,23 +72,30 @@ pub fn read<R: Read + Seek>(inner: R, len: u64) -> Result<Volume> {
     let mut primary: Option<(Option<String>, DirRef)> = None;
     let mut joliet: Option<DirRef> = None;
     let mut has_udf = false;
+    let mut terminated = false;
 
     for lba in 16..64u32 {
         if (u64::from(lba) + 1) * SECTOR > len {
             break;
         }
         let d = r.read_at(lba, SECTOR as usize)?;
+        if terminated && !matches!(&d[1..6], b"BEA01" | b"NSR02" | b"NSR03" | b"TEA01") {
+            break;
+        }
         match &d[1..6] {
+            b"CD001" if terminated => break,
             b"CD001" => match d[0] {
                 1 if primary.is_none() => {
                     let label = String::from_utf8_lossy(&d[40..72]).trim().to_owned();
                     let root = DirRef { lba: le32(&d[158..162]), len: le32(&d[166..170]) };
                     primary = Some(((!label.is_empty()).then_some(label), root));
                 }
-                2 if matches!(&d[88..91], b"%/@" | b"%/C" | b"%/E") => {
+                2 if joliet.is_none() && matches!(&d[88..91], b"%/@" | b"%/C" | b"%/E") => {
                     joliet = Some(DirRef { lba: le32(&d[158..162]), len: le32(&d[166..170]) });
                 }
-                255 => {}
+                // Set terminator: what follows is data, not descriptors. UDF
+                // descriptors come right after it, so keep scanning only for those.
+                255 => terminated = true,
                 _ => {}
             },
             b"BEA01" | b"NSR02" | b"NSR03" => has_udf = true,
@@ -266,6 +273,21 @@ mod tests {
         let paths: Vec<_> = v.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["README.TXT", "EFI", "EFI/BOOT", "EFI/BOOT/BOOTX64.EFI"]);
         assert_eq!(v.entries[3].size, 5);
+    }
+
+    #[test]
+    fn ignores_descriptors_after_terminator() {
+        // Regression: Arch ISOs have descriptor-like data after the set terminator.
+        let mut img = testing::image("ARCH", true, false);
+        let s = 21 * SECTOR as usize;
+        img[s] = 2;
+        img[s + 1..s + 6].copy_from_slice(b"CD001");
+        img[s + 88..s + 91].copy_from_slice(b"%/E");
+        img[s + 158..s + 162].copy_from_slice(&20u32.to_le_bytes());
+        img[s + 166..s + 170].copy_from_slice(&(SECTOR as u32).to_le_bytes());
+        let v = read(Cursor::new(&img), img.len() as u64).unwrap();
+        assert!(!v.joliet);
+        assert!(v.entries.iter().any(|e| e.path == "EFI/BOOT/BOOTX64.EFI"));
     }
 
     #[test]

@@ -31,7 +31,17 @@ impl AppServices {
             disk: Arc::new(noflash_disk::WindowsDiskManager),
             iso: Arc::new(noflash_disk::IsoUnpacker),
             boot: Arc::new(noflash_boot::UefiBootManager::default()),
-            mode: ExecutionMode::DryRun,
+            mode: mode_from_args(),
         }
+    }
+}
+
+/// Dry run unless started with `--real`. Real mode changes disks and firmware:
+/// it is experimental and meant for testing on a machine with a backup.
+fn mode_from_args() -> ExecutionMode {
+    if std::env::args().any(|a| a == "--real") {
+        ExecutionMode::Real
+    } else {
+        ExecutionMode::DryRun
     }
 }

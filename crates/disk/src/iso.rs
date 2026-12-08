@@ -156,7 +156,9 @@ mod real {
         let path = ps::quote(&iso.path.display().to_string());
         let out = ps::run(&format!(
             "$i = Mount-DiskImage -ImagePath {path} -StorageType ISO -Access ReadOnly -PassThru\n\
-             \"letter=$(($i | Get-Volume).DriveLetter)\""
+             $l = $null\n\
+             for ($n = 0; $n -lt 20 -and -not $l; $n++) {{ $l = ($i | Get-Volume).DriveLetter; if (-not $l) {{ Start-Sleep -Milliseconds 500 }} }}\n\
+             \"letter=$l\""
         ))?;
         let unmount = || ps::run(&format!("Dismount-DiskImage -ImagePath {path} | Out-Null"));
         let letter = ps::Kv(ps::parse_kv(&out)).str("letter").map(str::to_owned);

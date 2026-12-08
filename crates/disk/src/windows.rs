@@ -126,9 +126,19 @@ pub(crate) fn build_plan(sys: &SystemVolume, iso: &IsoImage, mode: ExecutionMode
         source_volume: sys.info.clone(),
         partition_style: sys.style.clone(),
         new_partition_bytes: size,
-        label: LABEL.to_owned(),
+        label: partition_label(iso),
         mode,
     })
+}
+
+/// Linux live images find their files by volume label (for example Arch uses
+/// `archisolabel=ARCH_202612`), so the FAT32 partition takes the ISO label when
+/// it is a valid FAT label: at most 11 characters, upper-case letters, digits, `_` or `-`.
+pub(crate) fn partition_label(iso: &IsoImage) -> String {
+    match iso.volume_label.as_deref() {
+        Some(l) if !l.is_empty() && l.len() <= 11 && l.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'-') => l.to_owned(),
+        _ => LABEL.to_owned(),
+    }
 }
 
 /// The partition a dry run pretends to create: right after the shrunk volume.
@@ -332,7 +342,12 @@ mod tests {
     fn plan_rules() {
         let gpt = parse_system_volume(&kv("GPT", "2")).unwrap();
         let p = build_plan(&gpt, &iso(), ExecutionMode::DryRun).unwrap();
-        assert_eq!(p.label, LABEL);
+        assert_eq!(p.label, "ARCH");
+        let mut long = iso();
+        long.volume_label = Some("Fedora-WS-Live-45".into());
+        assert_eq!(partition_label(&long), LABEL);
+        long.volume_label = Some("ARCH_202612".into());
+        assert_eq!(partition_label(&long), "ARCH_202612");
         assert_eq!(p.new_partition_bytes % MIB, 0);
 
         let mbr = parse_system_volume(&kv("MBR", "2")).unwrap();
