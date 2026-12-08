@@ -331,7 +331,7 @@ fn same_iso_label_extracts_with_distinct_partition_labels() {
 }
 
 #[test]
-fn cleanup_removes_everything_farthest_partition_first() {
+fn cleanup_removes_everything_nearest_partition_first() {
     let log = Log::default();
     let (d, i, b) = (disk(&log), iso_fake(&log), boot(&log));
     let out = run(&d, &i, &b, &plan_of(&["ubuntu", "fedora", "mint"])).unwrap();
@@ -339,8 +339,9 @@ fn cleanup_removes_everything_farthest_partition_first() {
     let report = remove_installed(&b, &d, &out.slots, ExecutionMode::DryRun);
     assert!(report.error.is_none());
     assert_eq!(report.removed.len(), 3);
-    // Slot 0 has the highest offset (created first, at the end of the disk).
-    assert_eq!(log.get()[before..], ["remove_entry7", "remove0", "remove_entry8", "remove1", "remove_entry9", "remove2"]);
+    // Slot 2 was created last, right after the system volume (lowest offset): it goes first
+    // so the system volume can grow into each freed gap.
+    assert_eq!(log.get()[before..], ["remove_entry9", "remove2", "remove_entry8", "remove1", "remove_entry7", "remove0"]);
 }
 
 #[test]
@@ -348,9 +349,9 @@ fn cleanup_stops_at_first_error_and_reports_what_is_gone() {
     let log = Log::default();
     let (mut d, i, b) = (disk(&log), iso_fake(&log), boot(&log));
     let out = run(&d, &i, &b, &plan_of(&["ubuntu", "fedora"])).unwrap();
-    d.fail_remove = Some(5);
+    d.fail_remove = Some(6);
     let report = remove_installed(&b, &d, &out.slots, ExecutionMode::DryRun);
-    // Slot 0 (farthest) fails first; nothing was removed.
+    // Slot 1 (next to the system volume) goes first and fails; nothing was removed.
     assert!(report.error.is_some());
     assert!(report.removed.is_empty());
 }

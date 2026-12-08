@@ -359,7 +359,8 @@ mod real {
     fn grow_back(disk: u32, part: u32) -> Result<()> {
         ps::run(&format!(
             "$max = (Get-PartitionSupportedSize -DiskNumber {disk} -PartitionNumber {part}).SizeMax\n\
-             Resize-Partition -DiskNumber {disk} -PartitionNumber {part} -Size $max"
+             $cur = (Get-Partition -DiskNumber {disk} -PartitionNumber {part}).Size\n\
+             if ($max -gt $cur) {{ Resize-Partition -DiskNumber {disk} -PartitionNumber {part} -Size $max }}"
         ))
         .map(|_| ())
     }

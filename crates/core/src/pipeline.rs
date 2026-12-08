@@ -124,9 +124,10 @@ pub struct RemoveReport {
 }
 
 /// Removes the boot entries and partitions of installed slots. Each slot's entry goes
-/// before its partition, so the firmware never points at a missing partition. Slots go
-/// from the end of the disk towards the system volume, so every freed gap lies next to
-/// the volume that grows into it. Stops at the first error.
+/// before its partition, so the firmware never points at a missing partition. NoFlash
+/// stacks its partitions right after the system volume, so slots go from the one next
+/// to that volume outwards (lowest offset first): every freed gap then lies next to the
+/// volume that grows into it. Stops at the first error.
 pub fn remove_installed(
     boot: &dyn BootManager,
     disk: &dyn DiskManager,
@@ -134,7 +135,7 @@ pub fn remove_installed(
     mode: ExecutionMode,
 ) -> RemoveReport {
     let mut order: Vec<usize> = (0..slots.len()).collect();
-    order.sort_by_key(|&i| (slots[i].partition.disk_number, std::cmp::Reverse(slots[i].partition.offset_bytes)));
+    order.sort_by_key(|&i| (slots[i].partition.disk_number, slots[i].partition.offset_bytes));
     let mut removed = Vec::new();
     for i in order {
         let step = boot.remove_entry(&slots[i].boot_entry, mode).and_then(|()| disk.remove(&slots[i].partition, mode));
