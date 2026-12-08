@@ -1,0 +1,113 @@
+//! After unpacking: point boot loader configs at the new partition's label.
+//!
+//! Live images often find their files by volume label (`archisolabel=ARCH_202612`,
+//! `root=live:CDLABEL=Fedora-WS-Live-45`, `misolabel=...`, `search --label ...`).
+//! FAT32 labels are at most 11 upper-case characters, so when the ISO label does
+//! not fit, the partition gets another label and these references must follow.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use noflash_core::Result;
+
+/// Config files larger than this are not boot loader configs.
+const MAX_CONFIG: u64 = 1024 * 1024;
+const MAX_DEPTH: usize = 8;
+
+fn is_config(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let in_entries = path.parent().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("entries"));
+    matches!(ext.as_deref(), Some("cfg" | "conf")) || in_entries
+}
+
+fn replace_all(hay: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
+    if from.is_empty() || !hay.windows(from.len()).any(|w| w == from) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hay.len());
+    let mut i = 0;
+    while i < hay.len() {
+        if hay[i..].starts_with(from) {
+            out.extend_from_slice(to);
+            i += from.len();
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Replaces `iso_label` (also in its `\x20`-escaped form) with `new_label` in
+/// boot loader config files under `root`. Returns the files changed.
+pub fn retarget_labels(root: &Path, iso_label: &str, new_label: &str) -> Result<Vec<PathBuf>> {
+    let mut changed = Vec::new();
+    if iso_label.is_empty() || iso_label == new_label {
+        return Ok(changed);
+    }
+    let escaped = iso_label.replace(' ', "\x20");
+    let pairs: Vec<(&[u8], &[u8])> = if escaped != iso_label {
+        vec![(escaped.as_bytes(), new_label.as_bytes()), (iso_label.as_bytes(), new_label.as_bytes())]
+    } else {
+        vec![(iso_label.as_bytes(), new_label.as_bytes())]
+    };
+    walk(root, 0, &pairs, &mut changed)?;
+    Ok(changed)
+}
+
+fn walk(dir: &Path, depth: usize, pairs: &[(&[u8], &[u8])], changed: &mut Vec<PathBuf>) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        let path = entry.path();
+        if meta.is_dir() {
+            walk(&path, depth + 1, pairs, changed)?;
+        } else if meta.is_file() && meta.len() <= MAX_CONFIG && is_config(&path) {
+            let mut data = fs::read(&path)?;
+            let mut touched = false;
+            for (from, to) in pairs {
+                if let Some(new) = replace_all(&data, from, to) {
+                    data = new;
+                    touched = true;
+                }
+            }
+            if touched {
+                fs::write(&path, &data)?;
+                changed.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_only_boot_configs() {
+        let dir = std::env::temp_dir().join(format!("noflash-fixup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("loader/entries")).unwrap();
+        fs::create_dir_all(dir.join("boot/grub")).unwrap();
+        fs::write(dir.join("loader/entries/01-omarchy.conf"), "options archisolabel=OMARCHY_202612 quiet\n").unwrap();
+        fs::write(dir.join("boot/grub/grub.cfg"), "search --label 'Fedora WS 45'\nroot=live:CDLABEL=Fedora\x20WS\x2045\n").unwrap();
+        fs::write(dir.join("data.bin"), "OMARCHY_202612").unwrap();
+
+        let a = retarget_labels(&dir, "OMARCHY_202612", "NOFLASH").unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(fs::read_to_string(dir.join("loader/entries/01-omarchy.conf")).unwrap(), "options archisolabel=NOFLASH quiet\n");
+        assert_eq!(fs::read_to_string(dir.join("data.bin")).unwrap(), "OMARCHY_202612");
+
+        retarget_labels(&dir, "Fedora WS 45", "NOFLASH").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("boot/grub/grub.cfg")).unwrap(),
+            "search --label 'NOFLASH'\nroot=live:CDLABEL=NOFLASH\n"
+        );
+        assert!(retarget_labels(&dir, "NOFLASH", "NOFLASH").unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

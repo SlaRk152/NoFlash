@@ -86,6 +86,14 @@ impl IsoExtractor for IsoUnpacker {
 fn dry_run(iso: &IsoImage, progress: &dyn ProgressSink, cancel: &CancelToken) -> Result<()> {
     let vol = iso9660::read_file(&iso.path)?;
     let total: u64 = vol.entries.iter().map(|e| e.size).sum();
+    if let Some(label) = iso.volume_label.as_deref() {
+        let new_label = crate::windows::partition_label(iso);
+        if label != new_label {
+            progress.report(ProgressEvent::new(Stage::Extracting).with_message(format!(
+                "Would point boot configs from label {label} to {new_label}"
+            )));
+        }
+    }
     let mut done = 0;
     for e in vol.entries.iter().filter(|e| !e.is_dir) {
         cancel.check()?;
@@ -142,6 +150,18 @@ pub(crate) fn copy_tree(
     Ok(())
 }
 
+/// Points boot configs at the partition label when it differs from the ISO label.
+fn retarget(iso: &IsoImage, target: &Path, progress: &dyn ProgressSink) -> Result<()> {
+    let Some(iso_label) = iso.volume_label.as_deref() else { return Ok(()) };
+    let new_label = crate::windows::partition_label(iso);
+    let changed = crate::fixup::retarget_labels(target, iso_label, &new_label)?;
+    progress.report(
+        ProgressEvent::new(Stage::Extracting)
+            .with_message(format!("Pointed {} boot config file(s) at label {new_label}", changed.len())),
+    );
+    Ok(())
+}
+
 #[cfg(windows)]
 mod real {
     use super::*;
@@ -166,6 +186,7 @@ mod real {
             Some(l) => {
                 let mut done = 0;
                 copy_tree(Path::new(&format!("{l}:\\")), target, iso.size_bytes, &mut done, progress, cancel)
+                    .and_then(|()| retarget(iso, target, progress))
             }
             None => Err(Error::InvalidIso("Windows could not mount the image".into())),
         };
