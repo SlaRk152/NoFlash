@@ -122,9 +122,13 @@ fn release_row<'a>(app: &App, index: usize, r: &'a DistroRelease) -> Element<'a,
             text(size).size(13).color(theme::muted()),
             Space::new().width(6),
             button(text("Download").size(14))
+                .style(theme::secondary)
+                .padding([6, 16])
+                .on_press_maybe((!app.inspecting).then_some(Message::Download(index, false))),
+            button(text("Download & install").size(14))
                 .style(theme::primary)
                 .padding([6, 16])
-                .on_press_maybe((!app.inspecting).then_some(Message::Download(index))),
+                .on_press_maybe((!app.inspecting).then_some(Message::Download(index, true))),
         ]
         .spacing(10)
         .align_y(Center),

@@ -80,6 +80,8 @@ pub(crate) struct Running {
     pub cancel: CancelToken,
     pub last: Option<ProgressEvent>,
     pub cancelling: bool,
+    /// For a download: continue straight to the checks once the image is verified.
+    pub then_install: bool,
 }
 
 pub(crate) enum DoneState {
@@ -161,7 +163,8 @@ pub(crate) enum Message {
     Browsed(Option<PathBuf>),
     UsePath,
     Inspected(Result<IsoImage, AppError>),
-    Download(usize),
+    /// Download a catalog entry; the flag continues to the checks when it succeeds.
+    Download(usize, bool),
     ChecksDone(Result<Vec<checks::CheckItem>, AppError>),
     RerunChecks,
     PlanLoaded(Result<InstallPlan, AppError>),
@@ -243,6 +246,7 @@ impl App {
             cancel: cancel.clone(),
             last: None,
             cancelling: false,
+            then_install: false,
         });
         self.screen = Screen::Progress;
         let rx = worker::start(self.services.clone(), job, cancel);
@@ -301,12 +305,16 @@ impl App {
                     Err(e) => self.source_error = Some(e),
                 }
             }
-            Message::Download(index) => {
+            Message::Download(index, then_install) => {
                 if let Loadable::Ready(list) = &self.catalog {
                     if let Some(release) = list.get(index).cloned() {
                         self.source_error = None;
                         let title = format!("Downloading {} {}", release.name, release.version);
-                        return self.start_job(Job::Download(release), title);
+                        let task = self.start_job(Job::Download(release), title);
+                        if let Some(r) = &mut self.running {
+                            r.then_install = then_install;
+                        }
+                        return task;
                     }
                 }
             }
@@ -346,9 +354,15 @@ impl App {
             }
             Message::Job(JobEvent::Finished(result)) => {
                 let was_download = self.running.as_ref().is_some_and(|r| r.stages.len() == 3);
+                let then_install = self.running.as_ref().is_some_and(|r| r.then_install);
                 self.running = None;
                 match result {
-                    Ok(JobOutput::Downloaded(iso)) => return self.accept_iso(iso),
+                    Ok(JobOutput::Downloaded(iso)) if then_install => return self.accept_iso(iso),
+                    Ok(JobOutput::Downloaded(iso)) => {
+                        // Plain download: back to the source picker with the verified file filled in.
+                        self.path_input = iso.path.display().to_string();
+                        self.screen = Screen::Source;
+                    }
                     Ok(JobOutput::Installed(outcome)) => {
                         self.leftovers =
                             Some(Leftovers { partition: outcome.partition, entry: outcome.boot_entry });
