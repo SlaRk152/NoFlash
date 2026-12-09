@@ -33,7 +33,7 @@ pub fn describe_error(err: &Error) -> String {
     match err {
         // ERROR_VIRUS_INFECTED: antivirus blocked a file from the image while copying.
         // Seen with Kali Linux, whose security tools Windows Defender flags.
-        Error::Io(e) if e.raw_os_error() == Some(225) => "Windows Security blocked a file from the image while copying it. Images with security tools (such as Kali Linux) trip it. If you trust the image (NoFlash verified its checksum and signature), allow the blocked item in Windows Security > Protection history, or add the NoFlash partition as an exclusion, then try again.".into(),
+        Error::Io(e) if e.raw_os_error() == Some(225) => "Windows Security blocked a file from the image while copying it. Images with security tools (such as Kali Linux) trip it, even though NoFlash verified the image's checksum and signature. To go ahead, turn off Real-time protection for a few minutes in Windows Security > Virus & threat protection > Manage settings, run the install again, then turn it back on.".into(),
         Error::Io(e) => format!("A file operation failed: {e}."),
         Error::Network(e) => format!("The network request failed: {e}. Check your internet connection and try again."),
         Error::ChecksumMismatch { path, .. } => format!(
