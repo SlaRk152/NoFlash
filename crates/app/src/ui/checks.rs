@@ -274,6 +274,7 @@ fn uefi_check(isos: &[IsoImage]) -> CheckItem {
 fn label_check(isos: &[IsoImage]) -> Option<CheckItem> {
     let bad: Vec<&IsoImage> = isos
         .iter()
+        .filter(|i| !i.boot_method.is_nixos())
         .filter(|i| i.volume_label.as_deref().is_some_and(|l| !noflash_disk::windows::fits_fat_label(l)))
         .collect();
     let first = bad.first()?;
@@ -283,7 +284,7 @@ fn label_check(isos: &[IsoImage]) -> Option<CheckItem> {
         "Volume label",
         Status::Warn,
         format!(
-            "{prefix}This image is labelled {label}, which FAT32 cannot hold. NoFlash points the boot menu at the new label, but some images (NixOS) look for their label from inside and will not start."
+            "{prefix}This image is labelled {label}, which FAT32 cannot hold. NoFlash points the boot menu at the new label, but an image that looks for its own label from inside may not start."
         ),
     ))
 }
@@ -322,15 +323,19 @@ mod tests {
             kind: IsoKind::Linux,
             uefi_bootable: true,
             largest_file_bytes: 1,
+            boot_method: Default::default(),
         }
     }
 
     #[test]
     fn long_or_odd_labels_warn() {
         assert!(label_check(&[iso(Some("ARCH_202612")), iso(None)]).is_none());
-        let w = label_check(&[iso(Some("nixos-minimal-26.11-x86_64"))]).unwrap();
+        let w = label_check(&[iso(Some("some-long-label-26.11-x86_64"))]).unwrap();
         assert_eq!(w.status, Status::Warn);
-        assert!(w.detail.contains("nixos-minimal-26.11-x86_64") && w.detail.contains("FAT32 cannot hold"));
+        assert!(w.detail.contains("some-long-label-26.11-x86_64") && w.detail.contains("FAT32 cannot hold"));
         assert!(label_check(&[iso(Some("lower"))]).is_some());
+        let mut nixos = iso(Some("nixos-minimal-26.11-x86_64"));
+        nixos.boot_method = noflash_core::iso::BootMethod::NixosIsoFile { unpacked_bytes: 1 };
+        assert!(label_check(&[nixos]).is_none());
     }
 }

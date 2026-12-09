@@ -56,6 +56,24 @@ pub fn retarget_labels(root: &Path, iso_label: &str, new_label: &str) -> Result<
     Ok(changed)
 }
 
+/// The kernel parameters that make the NixOS initrd loop-mount `/nixos.iso` from the
+/// NoFlash partition (labelled `label`), so udev creates the by-label link the image
+/// waits for. Replaces `${isoboot}` in NixOS boot configs.
+pub fn nixos_isoboot(label: &str) -> String {
+    format!(
+        "rd.systemd.mount-extra=LABEL={label}:/sysroot/noflash:vfat:ro rd.systemd.mount-extra=/sysroot/noflash/nixos.iso:/sysroot/noflash-iso:iso9660:ro,loop,x-systemd.requires-mounts-for=/sysroot/noflash"
+    )
+}
+
+/// Replaces `${isoboot}` in the boot loader configs under `root`. Returns the files changed.
+pub fn set_nixos_isoboot(root: &Path, label: &str) -> Result<Vec<PathBuf>> {
+    let mut changed = Vec::new();
+    let value = nixos_isoboot(label);
+    let pairs: Vec<(&[u8], &[u8])> = vec![(b"${isoboot}", value.as_bytes())];
+    walk(root, 0, &pairs, &mut changed)?;
+    Ok(changed)
+}
+
 fn walk(dir: &Path, depth: usize, pairs: &[(&[u8], &[u8])], changed: &mut Vec<PathBuf>) -> Result<()> {
     if depth > MAX_DEPTH {
         return Ok(());
@@ -87,6 +105,22 @@ fn walk(dir: &Path, depth: usize, pairs: &[(&[u8], &[u8])], changed: &mut Vec<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fills_in_nixos_isoboot() {
+        let dir = std::env::temp_dir().join(format!("noflash-isoboot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("EFI/BOOT")).unwrap();
+        fs::write(dir.join("EFI/BOOT/grub.cfg"), "linux /boot/bzImage init=/x ${isoboot} quiet\n").unwrap();
+        let changed = set_nixos_isoboot(&dir, "NIXOS_ISO").unwrap();
+        assert_eq!(changed.len(), 1);
+        let text = fs::read_to_string(dir.join("EFI/BOOT/grub.cfg")).unwrap();
+        assert_eq!(
+            text,
+            "linux /boot/bzImage init=/x rd.systemd.mount-extra=LABEL=NIXOS_ISO:/sysroot/noflash:vfat:ro rd.systemd.mount-extra=/sysroot/noflash/nixos.iso:/sysroot/noflash-iso:iso9660:ro,loop,x-systemd.requires-mounts-for=/sysroot/noflash quiet\n"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn rewrites_only_boot_configs() {

@@ -27,7 +27,7 @@ Dry-run mode (shown in the header) only walks through the steps and changes noth
 
 - Shrinks the Windows system drive (C:) by the size shown on the Review screen.
 - Creates a FAT32 partition labelled after the distribution (the "NOFLASH" partition) in the freed space.
-- Copies the ISO contents onto that partition.
+- Copies the ISO contents onto that partition. NixOS images are copied as one file onto the partition and started from there (its installer looks for its own image).
 - Adds one UEFI boot entry and sets it as the boot target for the next restart only (`BootNext`).
 - Saves a copy of your firmware boot menu first, so dropped entries can be restored.
 
@@ -71,5 +71,4 @@ The steps are the same. What differs:
 - **Secure Boot error or black screen at start.** Turn Secure Boot off in the firmware settings, then retry.
 - **BitLocker message.** Suspend BitLocker in Windows (Settings > Privacy & security > Device encryption, or `manage-bde -protectors -disable C:`), then run the check again.
 - **A boot entry of another system is missing.** Open Clean up and use Restore boot entries. If that fails, re-create the entry from the other system (for example by reinstalling its boot loader).
-- **NixOS starts but stops at "waiting for /dev/disk/by-label/nixos-...".** The NixOS image finds itself by its volume label, which is written inside the image, and that label is too long for FAT32. NixOS images cannot start from a NoFlash partition yet; use a USB stick for NixOS.
 - **The installer did not appear.** Restart once more; the entry is used once. If it is gone, run NoFlash again.

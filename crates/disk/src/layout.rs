@@ -587,7 +587,7 @@ pub fn build_plan(p: &Probe, isos: &[IsoImage], mode: ExecutionMode) -> Result<I
             return Err(Error::Unsupported("the image has a file of 4 GiB or more, which FAT32 cannot hold".into()));
         }
     }
-    let sizes: Vec<u64> = isos.iter().map(|i| sizing::partition_size(i.size_bytes)).collect();
+    let sizes: Vec<u64> = isos.iter().map(|i| sizing::partition_size(i.payload_bytes())).collect();
     let (_, info) = decide(p, &sizes)?;
     let labels = assign_labels(isos);
     let slots = isos
@@ -1134,6 +1134,7 @@ mod tests {
             kind: noflash_core::iso::IsoKind::Linux,
             uefi_bootable: true,
             largest_file_bytes: 900 * MIB,
+            boot_method: Default::default(),
         }
     }
 

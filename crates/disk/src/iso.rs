@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use noflash_core::iso::{IsoExtractor, IsoImage, IsoKind};
+use noflash_core::iso::{BootMethod, IsoExtractor, IsoImage, IsoKind};
 use noflash_core::progress::{CancelToken, ProgressEvent, ProgressSink, Stage};
 use noflash_core::{Error, ExecutionMode, Result};
 
@@ -11,6 +11,11 @@ use crate::sizing::FAT32_MAX_FILE;
 
 const UEFI_LOADER: &str = "efi/boot/bootx64.efi";
 const LINUX_HINTS: &[&str] = &["boot/grub", "isolinux", "casper", "live", "arch", "liveos", "images/pxeboot"];
+/// The big read-only store of a NixOS installer; the loop-mounted `.iso` file replaces it.
+const NIX_STORE: &str = "nix-store.squashfs";
+const NIXOS_MARKER: &str = "efi/nixos-installer-image";
+/// Name of the copied image on the partition.
+pub(crate) const NIXOS_ISO_NAME: &str = "nixos.iso";
 const WINDOWS_HINTS: &[&str] = &["sources/install.wim", "sources/install.esd", "bootmgr"];
 
 /// Reads ISO images and copies their files to the NoFlash partition.
@@ -36,13 +41,27 @@ pub(crate) fn describe(path: &Path, size_bytes: u64, vol: &Volume) -> IsoImage {
         IsoKind::Unknown
     };
 
+    let nixos = has_prefix(NIXOS_MARKER) || has(NIX_STORE);
+    let kind = if nixos && kind != IsoKind::Windows { IsoKind::Linux } else { kind };
+    let is_store = |e: &&iso9660::Entry| e.path.eq_ignore_ascii_case(NIX_STORE);
+
     // A UDF-only image hides its files from the ISO 9660 view. Windows x64 images are
     // UEFI-bootable, but we cannot see the size of install.wim, so assume the worst.
     let udf_only = vol.has_udf && files_only_readme;
     let largest = if udf_only {
         size_bytes
+    } else if nixos {
+        // The store is not unpacked, but the whole image is copied as one file.
+        let rest = vol.entries.iter().filter(|e| !e.is_dir && !is_store(e)).map(|e| e.size).max().unwrap_or(0);
+        rest.max(size_bytes)
     } else {
         vol.entries.iter().filter(|e| !e.is_dir).map(|e| e.size).max().unwrap_or(0)
+    };
+    let boot_method = if nixos {
+        let unpacked_bytes = vol.entries.iter().filter(|e| !e.is_dir && !is_store(e)).map(|e| e.size).sum();
+        BootMethod::NixosIsoFile { unpacked_bytes }
+    } else {
+        BootMethod::Unpack
     };
 
     IsoImage {
@@ -52,6 +71,7 @@ pub(crate) fn describe(path: &Path, size_bytes: u64, vol: &Volume) -> IsoImage {
         kind,
         uefi_bootable: has(UEFI_LOADER) || udf_only,
         largest_file_bytes: largest,
+        boot_method,
     }
 }
 
@@ -86,8 +106,14 @@ impl IsoExtractor for IsoUnpacker {
 /// Walks the image and reports what would be copied. Writes nothing.
 fn dry_run(iso: &IsoImage, new_label: &str, progress: &dyn ProgressSink, cancel: &CancelToken) -> Result<()> {
     let vol = iso9660::read_file(&iso.path)?;
-    let total: u64 = vol.entries.iter().map(|e| e.size).sum();
-    if let Some(label) = iso.volume_label.as_deref() {
+    let nixos = iso.boot_method.is_nixos();
+    let skip = |e: &&iso9660::Entry| nixos && e.path.eq_ignore_ascii_case(NIX_STORE);
+    let total = if nixos { iso.payload_bytes() } else { vol.entries.iter().map(|e| e.size).sum() };
+    if nixos {
+        progress.report(ProgressEvent::new(Stage::Extracting).with_message(format!(
+            "Would copy the image as {NIXOS_ISO_NAME} and point its boot config at label {new_label}"
+        )));
+    } else if let Some(label) = iso.volume_label.as_deref() {
         if label != new_label {
             progress.report(ProgressEvent::new(Stage::Extracting).with_message(format!(
                 "Would point boot configs from label {label} to {new_label}"
@@ -95,13 +121,21 @@ fn dry_run(iso: &IsoImage, new_label: &str, progress: &dyn ProgressSink, cancel:
         }
     }
     let mut done = 0;
-    for e in vol.entries.iter().filter(|e| !e.is_dir) {
+    for e in vol.entries.iter().filter(|e| !e.is_dir && !skip(e)) {
         cancel.check()?;
         done += e.size;
         progress.report(
             ProgressEvent::new(Stage::Extracting)
                 .with_progress(done, Some(total))
                 .with_message(format!("Would copy {}", e.path)),
+        );
+    }
+    if nixos {
+        done += iso.size_bytes;
+        progress.report(
+            ProgressEvent::new(Stage::Extracting)
+                .with_progress(done, Some(total))
+                .with_message(format!("Would copy {}", NIXOS_ISO_NAME)),
         );
     }
     Ok(())
@@ -118,8 +152,51 @@ pub(crate) fn copy_tree(
     progress: &dyn ProgressSink,
     cancel: &CancelToken,
 ) -> Result<()> {
+    copy_tree_skipping(from, to, None, total, done, progress, cancel)
+}
+
+/// Like [`copy_tree`], leaving out a top-level file called `skip`.
+pub(crate) fn copy_tree_skipping(
+    from: &Path,
+    to: &Path,
+    skip: Option<&str>,
+    total: u64,
+    done: &mut u64,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<()> {
     let root = fs::canonicalize(from)?;
-    copy_dir(&root, from, to, total, done, progress, cancel)
+    copy_dir(&root, from, to, skip, total, done, progress, cancel)
+}
+
+/// What `extract` does once the image's files are readable at `src`: unpack them and, for
+/// a NixOS image, add the image itself and the boot parameters that use it.
+fn install_files(
+    iso: &IsoImage,
+    src: &Path,
+    target: &Path,
+    label: &str,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<()> {
+    let mut done = 0;
+    if iso.boot_method.is_nixos() {
+        let total = iso.payload_bytes();
+        copy_tree_skipping(src, target, Some(NIX_STORE), total, &mut done, progress, cancel)?;
+        copy_file(&iso.path, &target.join(NIXOS_ISO_NAME), total, &mut done, progress, cancel)?;
+        let changed = crate::fixup::set_nixos_isoboot(target, label)?;
+        if changed.is_empty() {
+            return Err(Error::InvalidIso("the NixOS image has no boot config that can be pointed at the partition".into()));
+        }
+        progress.report(
+            ProgressEvent::new(Stage::Extracting)
+                .with_message(format!("Set the NixOS boot parameters in {} file(s)", changed.len())),
+        );
+        Ok(())
+    } else {
+        copy_tree(src, target, iso.size_bytes, &mut done, progress, cancel)?;
+        retarget(iso, target, label, progress)
+    }
 }
 
 fn copy_file(src: &Path, dst: &Path, total: u64, done: &mut u64, progress: &dyn ProgressSink, cancel: &CancelToken) -> Result<()> {
@@ -142,10 +219,12 @@ fn copy_file(src: &Path, dst: &Path, total: u64, done: &mut u64, progress: &dyn 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_dir(
     root: &Path,
     from: &Path,
     to: &Path,
+    skip: Option<&str>,
     total: u64,
     done: &mut u64,
     progress: &dyn ProgressSink,
@@ -159,8 +238,11 @@ fn copy_dir(
         let meta = fs::symlink_metadata(&src)?;
         let name = src.file_name().ok_or_else(|| Error::InvalidIso("file without a name".into()))?;
         let dst = to.join(name);
+        if skip.is_some_and(|s| name.to_string_lossy().eq_ignore_ascii_case(s)) {
+            continue;
+        }
         if meta.is_dir() {
-            copy_dir(root, &src, &dst, total, done, progress, cancel)?;
+            copy_dir(root, &src, &dst, None, total, done, progress, cancel)?;
         } else if meta.is_file() {
             copy_file(&src, &dst, total, done, progress, cancel)?;
         } else if meta.file_type().is_symlink() {
@@ -207,9 +289,7 @@ mod real {
         let letter = ps::Kv(ps::parse_kv(&out)).str("letter").map(str::to_owned);
         let result = match letter {
             Some(l) => {
-                let mut done = 0;
-                copy_tree(Path::new(&format!("{l}:\\")), target, iso.size_bytes, &mut done, progress, cancel)
-                    .and_then(|()| retarget(iso, target, label, progress))
+                install_files(iso, Path::new(&format!("{l}:\\")), target, label, progress, cancel)
             }
             None => Err(Error::InvalidIso("Windows could not mount the image".into())),
         };
@@ -256,9 +336,7 @@ mod real {
             let _ = fs::remove_dir(&dir);
             return Err(Error::InvalidIso(format!("the image could not be mounted ({why}). Is the loop device module available?")));
         }
-        let mut done = 0;
-        let result = copy_tree(&dir, target, iso.size_bytes, &mut done, progress, cancel)
-            .and_then(|()| retarget(iso, target, label, progress))
+        let result = install_files(iso, &dir, target, label, progress, cancel)
             .map(|()| {
                 // Push the data out before the boot entry is created.
                 let _ = Command::new("sync").status();
@@ -313,6 +391,78 @@ mod tests {
         assert!(iso.uefi_bootable);
         assert_eq!(iso.largest_file_bytes, 5);
         assert_eq!(iso.volume_label.as_deref(), Some("FEDORA"));
+    }
+
+    fn nixos_volume() -> Volume {
+        let e = |path: &str, size: u64, is_dir: bool| iso9660::Entry { path: path.into(), size, is_dir };
+        Volume {
+            label: Some("nixos-minimal-26.11-x86_64".into()),
+            has_udf: false,
+            joliet: true,
+            entries: vec![
+                e("EFI", 0, true),
+                e("EFI/BOOT", 0, true),
+                e("EFI/BOOT/BOOTX64.EFI", 900, false),
+                e("EFI/BOOT/grub.cfg", 100, false),
+                e("EFI/nixos-installer-image", 0, false),
+                e("boot", 0, true),
+                e("boot/bzImage", 2000, false),
+                e("nix-store.squashfs", 3_900_000_000, false),
+            ],
+        }
+    }
+
+    #[test]
+    fn nixos_image_is_copied_as_a_file() {
+        let size = 4_000_000_000;
+        let iso = describe(Path::new("n.iso"), size, &nixos_volume());
+        assert_eq!(iso.kind, IsoKind::Linux);
+        assert_eq!(iso.boot_method, BootMethod::NixosIsoFile { unpacked_bytes: 3000 });
+        // The store is not unpacked, so it does not count; the .iso file itself does.
+        assert_eq!(iso.largest_file_bytes, size);
+        assert_eq!(iso.payload_bytes(), size + 3000);
+
+        let big = describe(Path::new("n.iso"), 4_500_000_000, &nixos_volume());
+        assert!(big.largest_file_bytes > FAT32_MAX_FILE);
+    }
+
+    #[test]
+    fn other_images_stay_unpacked() {
+        let iso = describe_img(testing::image("FEDORA", true, false));
+        assert_eq!(iso.boot_method, BootMethod::Unpack);
+        assert_eq!(iso.payload_bytes(), iso.size_bytes);
+    }
+
+    #[test]
+    fn nixos_files_land_on_the_partition() {
+        let dir = std::env::temp_dir().join(format!("noflash-nixos-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        fs::create_dir_all(src.join("EFI/BOOT")).unwrap();
+        fs::write(src.join("EFI/BOOT/grub.cfg"), "linux /bzImage ${isoboot}
+").unwrap();
+        fs::write(src.join("nix-store.squashfs"), "STORE").unwrap();
+        fs::write(src.join("README"), "hi").unwrap();
+        let image = dir.join("nixos.iso");
+        fs::write(&image, "WHOLE-IMAGE").unwrap();
+        let iso = IsoImage {
+            path: image,
+            size_bytes: 11,
+            volume_label: Some("nixos-minimal-26.11-x86_64".into()),
+            kind: IsoKind::Linux,
+            uefi_bootable: true,
+            largest_file_bytes: 11,
+            boot_method: BootMethod::NixosIsoFile { unpacked_bytes: 50 },
+        };
+        let target = dir.join("target");
+        install_files(&iso, &src, &target, "NIXOS", &noflash_core::progress::NoProgress, &CancelToken::new()).unwrap();
+        assert!(!target.join("nix-store.squashfs").exists());
+        assert_eq!(fs::read_to_string(target.join("README")).unwrap(), "hi");
+        assert_eq!(fs::read_to_string(target.join(NIXOS_ISO_NAME)).unwrap(), "WHOLE-IMAGE");
+        let cfg = fs::read_to_string(target.join("EFI/BOOT/grub.cfg")).unwrap();
+        assert!(cfg.contains("rd.systemd.mount-extra=LABEL=NIXOS:/sysroot/noflash:vfat:ro"));
+        assert!(!cfg.contains("${isoboot}") && !cfg.contains("nixos-minimal"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

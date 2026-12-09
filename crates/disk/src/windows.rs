@@ -123,7 +123,7 @@ pub(crate) fn build_plan(sys: &SystemVolume, isos: &[IsoImage], mode: ExecutionM
             return Err(Error::Unsupported("the image has a file of 4 GiB or more, which FAT32 cannot hold".into()));
         }
     }
-    let sizes: Vec<u64> = isos.iter().map(|i| sizing::partition_size(i.size_bytes)).collect();
+    let sizes: Vec<u64> = isos.iter().map(|i| sizing::partition_size(i.payload_bytes())).collect();
     sizing::check_room_all(&sys.info, &sizes)?;
     let labels = assign_labels(isos);
     let slots = isos
@@ -454,6 +454,7 @@ mod tests {
             kind: IsoKind::Linux,
             uefi_bootable: true,
             largest_file_bytes: 900 * MIB,
+            boot_method: Default::default(),
         }
     }
 
@@ -524,6 +525,21 @@ mod tests {
         assert!(matches!(build_plan(&gpt, &[], ExecutionMode::DryRun), Err(Error::Unsupported(_))));
         let five = vec![iso(); MAX_SLOTS + 1];
         assert!(matches!(build_plan(&gpt, &five, ExecutionMode::DryRun), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn nixos_partition_holds_the_image_file_and_the_unpacked_rest() {
+        let gpt = parse_system_volume(&kv("GPT", "2")).unwrap();
+        let mut nixos = iso();
+        nixos.size_bytes = 3 * GIB;
+        nixos.largest_file_bytes = 3 * GIB;
+        nixos.boot_method = noflash_core::iso::BootMethod::NixosIsoFile { unpacked_bytes: 100 * MIB };
+        let p = build_plan(&gpt, &[nixos.clone()], ExecutionMode::DryRun).unwrap();
+        assert_eq!(p.slots[0].partition_bytes, sizing::partition_size(3 * GIB + 100 * MIB));
+        // The image file itself must stay under the FAT32 file limit.
+        nixos.size_bytes = 5 * GIB;
+        nixos.largest_file_bytes = 5 * GIB;
+        assert!(build_plan(&gpt, &[nixos], ExecutionMode::DryRun).is_err());
     }
 
     #[test]
