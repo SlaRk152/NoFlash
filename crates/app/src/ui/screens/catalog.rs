@@ -16,7 +16,7 @@ struct Category {
 }
 
 /// The last category takes everything that matches no other.
-const CATEGORIES: [Category; 4] = [
+const CATEGORIES: [Category; 5] = [
     Category {
         title: "Popular & beginner-friendly",
         blurb: "Easy to install and use; a good first choice.",
@@ -28,6 +28,11 @@ const CATEGORIES: [Category; 4] = [
         keys: &["arch", "omarchy", "cachyos", "endeavour", "manjaro"],
     },
     Category { title: "Gaming", blurb: "Ready for games out of the box.", keys: &["bazzite", "nobara", "garuda"] },
+    Category {
+        title: "True Linux user",
+        blurb: "NixOS: the whole system described in one config file. For those who want full control.",
+        keys: &["nixos"],
+    },
     Category { title: "Other", blurb: "Everything else.", keys: &[] },
 ];
 
@@ -35,8 +40,8 @@ const CATEGORIES: [Category; 4] = [
 fn category_of(id: &str) -> usize {
     let id = id.to_lowercase();
     let hit = |c: usize| CATEGORIES[c].keys.iter().any(|k| id.contains(k));
-    // Narrow lists first, so the specific category wins: Gaming, Arch-based, Popular.
-    [2, 1, 0].into_iter().find(|&c| hit(c)).unwrap_or(CATEGORIES.len() - 1)
+    // Narrow lists first, so the specific category wins: True Linux user, Gaming, Arch-based, Popular.
+    [3, 2, 1, 0].into_iter().find(|&c| hit(c)).unwrap_or(CATEGORIES.len() - 1)
 }
 
 pub fn view(app: &App) -> Element<'_, Message> {

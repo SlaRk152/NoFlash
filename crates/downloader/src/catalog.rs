@@ -44,8 +44,8 @@
 //!   https://archive.kali.org/archive-key.asc; issuer of cdimage.kali.org/current/SHA256SUMS.gpg.
 //! * Kubuntu uses the Ubuntu CD key above (issuer of cdimage.ubuntu.com/kubuntu/.../SHA256SUMS.gpg).
 //!
-//! Without any signature (HTTPS to the official host is the trust anchor): Pop!_OS
-//! (SHA256SUMS in the build directory), Bazzite
+//! Without any signature (HTTPS to the official host is the trust anchor): NixOS
+//! (.iso.sha256 next to the image), Pop!_OS (SHA256SUMS in the build directory), Bazzite
 //! (-CHECKSUM file). Pinned checksums copied from the vendor's official pages: Zorin OS
 //! (https://help.zorin.com/docs/getting-started/check-the-integrity-of-your-copy-of-zorin-os/)
 //! and elementary OS (https://elementary.io/docs/installation).
@@ -79,9 +79,6 @@ struct Spec {
     refresh: Option<Refresh>,
 }
 
-// NixOS is not offered: its ISO finds itself by a volume label (nixos-minimal-26.11-x86_64)
-// baked into the initrd, which is longer than the 11 characters FAT32 allows, so it cannot
-// start from a NoFlash partition. Users can still pick their own NixOS ISO (a Check warns).
 fn specs() -> Vec<Spec> {
     vec![
         Spec { build: ubuntu_lts, refresh: Some(Refresh { list_url: "https://releases.ubuntu.com/26.04/SHA256SUMS", apply: ubuntu_refresh }) },
@@ -91,6 +88,8 @@ fn specs() -> Vec<Spec> {
         Spec { build: debian_netinst, refresh: Some(Refresh { list_url: "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/SHA256SUMS", apply: debian_netinst_refresh }) },
         Spec { build: arch_linux, refresh: Some(Refresh { list_url: "https://archlinux.org/iso/latest/sha256sums.txt", apply: arch_refresh }) },
         Spec { build: omarchy, refresh: Some(Refresh { list_url: "https://api.github.com/repos/omacom/omarchy/releases/latest", apply: omarchy_refresh }) },
+        Spec { build: nixos_graphical, refresh: Some(Refresh { list_url: "https://channels.nixos.org/nixos-26.11/latest-nixos-graphical-x86_64-linux.iso.sha256", apply: nixos_refresh }) },
+        Spec { build: nixos_minimal, refresh: Some(Refresh { list_url: "https://channels.nixos.org/nixos-26.11/latest-nixos-minimal-x86_64-linux.iso.sha256", apply: nixos_minimal_refresh }) },
         Spec { build: cachyos, refresh: Some(Refresh { list_url: "https://cachyos.org/download/", apply: cachyos_refresh }) },
         Spec { build: endeavouros, refresh: Some(Refresh { list_url: "https://mirror.moson.org/endeavouros/iso/", apply: endeavouros_refresh }) },
         Spec { build: manjaro_kde, refresh: None },
@@ -390,6 +389,88 @@ fn omarchy_refresh(r: &mut DistroRelease, json: &str) -> Option<()> {
         *r = omarchy_release(v, None, None);
     }
     Some(())
+}
+
+// ---------------------------------------------------------------- NixOS
+
+/// `flavor` is the ISO flavor in the file name: "graphical" or "minimal".
+fn nixos_release(flavor: &str, version: &str) -> Option<DistroRelease> {
+    // `version` looks like 26.11.1344.c8885d2a398f; the directory is nixos/<YY.MM>/nixos-<version>.
+    let (name, summary) = match flavor {
+        "graphical" => (
+            "NixOS (graphical, GNOME live)",
+            "Declarative Linux: the whole system is configured from one file. Live desktop (GNOME) with a graphical installer; more desktops can be chosen at install time.",
+        ),
+        "minimal" => (
+            "NixOS (minimal, no desktop)",
+            "Declarative Linux without a desktop: console installer and rescue tools, a much smaller download.",
+        ),
+        _ => return None,
+    };
+    let series: Vec<&str> = version.split('.').take(2).collect();
+    if series.len() != 2 || !series.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    if !version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
+        return None;
+    }
+    let dir = format!("https://releases.nixos.org/nixos/{}.{}/nixos-{version}", series[0], series[1]);
+    let file = format!("nixos-{flavor}-{version}-x86_64-linux.iso");
+    Some(DistroRelease {
+        id: format!("nixos-{flavor}"),
+        name: name.into(),
+        version: version.into(),
+        arch: Arch::X86_64,
+        iso_url: format!("{dir}/{file}"),
+        unsigned_checksums_url: Some(format!("{dir}/{file}.sha256")),
+        secure_boot: SecureBootSupport::NeedsOff,
+        iso_file_name: file,
+        checksum: None,
+        signature: None,
+        size_bytes: None,
+        homepage: "https://nixos.org".into(),
+        summary: summary.into(),
+    })
+}
+
+// Verified 2026-12-09: https://nixos.org/download/ (26.11 ISO image) lists exactly two official
+// installer ISOs per architecture: Graphical and Minimal (x86_64 and aarch64). The channel aliases
+// latest-nixos-{graphical,minimal}-x86_64-linux.iso redirect (302) to the pinned build below;
+// curl HEAD on each ISO and its .iso.sha256 returned 200. There are no separate GNOME/Plasma ISOs
+// for 26.11 (nixos-gnome-*, nixos-plasma6-* are 404 in the release directory); the graphical ISO
+// is the GNOME live image. aarch64 ISOs exist but the app targets x86_64 PCs, so they are skipped.
+const NIXOS_PINNED: &str = "26.11.1344.c8885d2a398f";
+
+fn nixos_graphical() -> DistroRelease {
+    // 4009754624 bytes (Content-Length via HEAD, 2026-12-09), just under 4 GiB (4294967296).
+    let mut r = nixos_release("graphical", NIXOS_PINNED).expect("valid pinned version");
+    r.size_bytes = Some(4_009_754_624);
+    r
+}
+
+fn nixos_minimal() -> DistroRelease {
+    // 1766227968 bytes (Content-Length via HEAD, 2026-12-09).
+    let mut r = nixos_release("minimal", NIXOS_PINNED).expect("valid pinned version");
+    r.size_bytes = Some(1_766_227_968);
+    r
+}
+
+/// The `.sha256` of the channel's "latest" alias names the current build.
+fn nixos_refresh_flavor(r: &mut DistroRelease, list: &str, flavor: &str) -> Option<()> {
+    let (name, _) = crate::checksums::parse_checksum_list(list).into_iter().next()?;
+    let v = name.strip_prefix(&format!("nixos-{flavor}-"))?.strip_suffix("-x86_64-linux.iso")?;
+    if v != r.version {
+        *r = nixos_release(flavor, v)?;
+    }
+    Some(())
+}
+
+fn nixos_refresh(r: &mut DistroRelease, list: &str) -> Option<()> {
+    nixos_refresh_flavor(r, list, "graphical")
+}
+
+fn nixos_minimal_refresh(r: &mut DistroRelease, list: &str) -> Option<()> {
+    nixos_refresh_flavor(r, list, "minimal")
 }
 
 // ---------------------------------------------------------------- CachyOS
@@ -910,7 +991,7 @@ mod tests {
     #[test]
     fn ids_are_unique_and_names_nonempty() {
         let releases = all();
-        assert!(releases.len() >= 18);
+        assert!(releases.len() >= 20);
         let ids: HashSet<_> = releases.iter().map(|r| r.id.clone()).collect();
         assert_eq!(ids.len(), releases.len());
         for r in &releases {
@@ -993,6 +1074,24 @@ mod tests {
         assert_eq!(r.signature.as_ref().unwrap().signature_url, "https://iso.omarchy.org/omarchy-4.7.1-x86.iso.sig");
         assert!(omarchy_refresh(&mut r, "{\"tag_name\": \"nightly\"}").is_none());
         assert!(omarchy_refresh(&mut r, "not json").is_none());
+
+        let mut r = nixos_graphical();
+        nixos_refresh(&mut r, &format!("{h}  nixos-graphical-26.11.2000.abcdef123456-x86_64-linux.iso\n")).unwrap();
+        assert_eq!(
+            r.iso_url,
+            "https://releases.nixos.org/nixos/26.11/nixos-26.11.2000.abcdef123456/nixos-graphical-26.11.2000.abcdef123456-x86_64-linux.iso"
+        );
+        assert!(r.unsigned_checksums_url.as_ref().unwrap().ends_with(".iso.sha256"));
+        assert!(nixos_refresh(&mut r, "garbage").is_none());
+        assert!(nixos_release("graphical", "x/../y").is_none());
+        assert!(nixos_release("gnome", NIXOS_PINNED).is_none());
+        let mut m = nixos_minimal();
+        assert_eq!(m.id, "nixos-minimal");
+        assert!(nixos_minimal_refresh(&mut m, &format!("{h}  nixos-graphical-26.11.2000.abcdef123456-x86_64-linux.iso
+")).is_none());
+        nixos_minimal_refresh(&mut m, &format!("{h}  nixos-minimal-26.11.2000.abcdef123456-x86_64-linux.iso
+")).unwrap();
+        assert!(m.iso_url.ends_with("/nixos-minimal-26.11.2000.abcdef123456-x86_64-linux.iso"));
 
         let mut r = cachyos();
         cachyos_refresh(&mut r, "x cachyos-desktop-linux-261123.iso y cdn/desktop/270105/cachyos-desktop-linux-270105.iso cachyos-handheld-linux-280101.iso").unwrap();
