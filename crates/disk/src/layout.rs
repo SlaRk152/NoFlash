@@ -584,7 +584,7 @@ pub fn build_plan(p: &Probe, isos: &[IsoImage], mode: ExecutionMode) -> Result<I
             return Err(Error::InvalidIso("the image cannot boot in UEFI mode".into()));
         }
         if iso.largest_file_bytes > FAT32_MAX_FILE {
-            return Err(Error::Unsupported("the image has a file of 4 GiB or more, which FAT32 cannot hold".into()));
+            return Err(Error::Unsupported(sizing::too_big_for_fat32(iso.largest_file_bytes)));
         }
     }
     let sizes: Vec<u64> = isos.iter().map(|i| sizing::partition_size(i.payload_bytes())).collect();

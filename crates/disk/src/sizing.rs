@@ -10,6 +10,16 @@ pub const GIB: u64 = 1024 * MIB;
 pub const FAT32_MAX_VOLUME: u64 = 32 * GIB;
 /// FAT32 cannot hold a file of 4 GiB or more.
 pub const FAT32_MAX_FILE: u64 = 4 * GIB - 1;
+
+/// The refusal for an image with a file FAT32 cannot hold. Such images (for example
+/// Fedora-based live images such as Nobara, whose `LiveOS/squashfs.img` is one file of
+/// several GiB) cannot be split: the initrd looks for that one file.
+pub fn too_big_for_fat32(largest_file: u64) -> String {
+    format!(
+        "the image holds a file of {:.1} GiB, but FAT32 (the only file system every UEFI firmware can boot from) cannot store a file of 4 GiB or more, and the image's live system cannot be split into smaller files",
+        largest_file as f64 / GIB as f64
+    )
+}
 /// Free space that must stay on the system volume after shrinking.
 pub const KEEP_FREE: u64 = 10 * GIB;
 

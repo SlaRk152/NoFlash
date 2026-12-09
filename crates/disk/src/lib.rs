@@ -8,6 +8,7 @@
 
 pub mod iso;
 pub mod fixup;
+pub mod grubfix;
 pub mod iso9660;
 pub mod layout;
 #[cfg(target_os = "linux")]

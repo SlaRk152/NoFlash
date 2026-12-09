@@ -7,7 +7,7 @@ use noflash_core::progress::{CancelToken, ProgressEvent, ProgressSink, Stage};
 use noflash_core::{Error, ExecutionMode, Result};
 
 use crate::iso9660::{self, Volume};
-use crate::sizing::FAT32_MAX_FILE;
+use crate::sizing::{self, FAT32_MAX_FILE};
 
 const UEFI_LOADER: &str = "efi/boot/bootx64.efi";
 const LINUX_HINTS: &[&str] = &["boot/grub", "isolinux", "casper", "live", "arch", "liveos", "images/pxeboot"];
@@ -92,9 +92,7 @@ impl IsoExtractor for IsoUnpacker {
         cancel: &CancelToken,
     ) -> Result<()> {
         if iso.largest_file_bytes > FAT32_MAX_FILE {
-            return Err(Error::Unsupported(
-                "the image has a file of 4 GiB or more, which FAT32 cannot hold".into(),
-            ));
+            return Err(Error::Unsupported(sizing::too_big_for_fat32(iso.largest_file_bytes)));
         }
         match mode {
             ExecutionMode::DryRun => dry_run(iso, target_label, progress, cancel),
@@ -195,6 +193,14 @@ fn install_files(
         Ok(())
     } else {
         copy_tree(src, target, iso.size_bytes, &mut done, progress, cancel)?;
+        // manjaro-tools images: a GRUB core that reads only ISO 9660 cannot start from FAT32.
+        let added = crate::grubfix::add_filesystem_modules(target)?;
+        if !added.is_empty() {
+            progress.report(ProgressEvent::new(Stage::Extracting).with_message(format!(
+                "Added the GRUB modules {} to the boot loader so it can read the partition",
+                added.join(", ")
+            )));
+        }
         retarget(iso, target, label, progress)
     }
 }
