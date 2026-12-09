@@ -54,7 +54,7 @@ pub fn stage_label(stage: Stage) -> &'static str {
         Stage::Verifying => "Verifying checksum and signature",
         Stage::Inspecting => "Reading the image",
         Stage::CheckingSystem => "Checking the system",
-        Stage::ShrinkingVolume => "Shrinking the Windows drive",
+        Stage::ShrinkingVolume => super::platform::pick("Shrinking the Windows drive", "Making room on the disk"),
         Stage::CreatingPartition => "Creating the NOFLASH partition",
         Stage::Formatting => "Formatting it as FAT32",
         Stage::Extracting => "Copying the installer files",
@@ -85,7 +85,7 @@ impl ProgressSink for ChannelSink {
 }
 
 fn download_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE")
+    std::env::var_os(if super::platform::LINUX { "HOME" } else { "USERPROFILE" })
         .map(|p| PathBuf::from(p).join("Downloads"))
         .unwrap_or_else(std::env::temp_dir)
         .join("NoFlash")

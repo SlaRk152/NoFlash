@@ -4,6 +4,7 @@ use noflash_core::boot::SecureBootState;
 use noflash_core::iso::{IsoImage, IsoKind};
 use noflash_core::Error;
 
+use super::platform;
 use super::services_ref::Services;
 use super::util::{describe_error, format_bytes};
 
@@ -49,7 +50,7 @@ pub fn can_continue(items: &[CheckItem]) -> bool {
 
 /// True when the administrator check failed (real mode without rights).
 pub fn needs_admin(items: &[CheckItem]) -> bool {
-    items.iter().any(|i| i.title == "Administrator rights" && i.status == Status::Fail)
+    items.iter().any(|i| i.title == platform::ADMIN_TITLE && i.status == Status::Fail)
 }
 
 const FAT32_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
@@ -59,18 +60,28 @@ pub fn run(s: &Services, isos: &[IsoImage]) -> Vec<CheckItem> {
     let mut items = Vec::new();
 
     items.push(if crate::elevate::is_elevated() {
-        CheckItem::new("Administrator rights", Status::Pass, "NoFlash runs with administrator rights.")
+        CheckItem::new(
+            platform::ADMIN_TITLE,
+            Status::Pass,
+            platform::pick("NoFlash runs with administrator rights.", "NoFlash runs with root rights."),
+        )
     } else if s.mode == noflash_core::ExecutionMode::Real {
         CheckItem::new(
-            "Administrator rights",
+            platform::ADMIN_TITLE,
             Status::Fail,
-            "Real mode changes disks and the boot menu, which needs administrator rights.",
+            platform::pick(
+                "Real mode changes disks and the boot menu, which needs administrator rights.",
+                "Real mode changes disks and the boot menu, which needs root rights.",
+            ),
         )
     } else {
         CheckItem::new(
-            "Administrator rights",
+            platform::ADMIN_TITLE,
             Status::Warn,
-            "Not needed for practice mode. Real mode needs administrator rights.",
+            platform::pick(
+                "Not needed for practice mode. Real mode needs administrator rights.",
+                "Not needed for practice mode. Real mode needs root rights.",
+            ),
         )
     });
 
@@ -99,6 +110,20 @@ pub fn run(s: &Services, isos: &[IsoImage]) -> Vec<CheckItem> {
         Err(e) => CheckItem::from_error("Secure Boot", &e),
     });
 
+    if platform::LINUX {
+        linux_volume_items(s, isos, &mut items);
+    } else {
+        windows_volume_items(s, isos, &mut items);
+    }
+
+    items.push(image_type(isos));
+    items.push(uefi_check(isos));
+    items.push(fat32_check(isos));
+
+    items
+}
+
+fn windows_volume_items(s: &Services, isos: &[IsoImage], items: &mut Vec<CheckItem>) {
     match s.disk.system_volume() {
         Ok(v) => {
             let name = v.drive_letter.map(|c| format!("{c}:")).unwrap_or_else(|| "System drive".into());
@@ -148,12 +173,61 @@ pub fn run(s: &Services, isos: &[IsoImage]) -> Vec<CheckItem> {
             items.push(CheckItem::from_error("Free space", &e));
         }
     }
+}
 
-    items.push(image_type(isos));
-    items.push(uefi_check(isos));
-    items.push(fat32_check(isos));
-
-    items
+/// Linux: what root is made of, and where the room for the partitions comes from.
+fn linux_volume_items(s: &Services, isos: &[IsoImage], items: &mut Vec<CheckItem>) {
+    match s.disk.system_volume() {
+        Ok(v) => {
+            let fs = v.filesystem.clone().unwrap_or_else(|| "unknown file system".into());
+            let btrfs = fs.eq_ignore_ascii_case("btrfs");
+            items.push(CheckItem::new(
+                platform::SYSTEM_VOLUME,
+                if btrfs { Status::Pass } else { Status::Warn },
+                format!(
+                    "Linux runs from / ({fs}), {} in total, {} free. {}",
+                    format_bytes(v.size_bytes),
+                    format_bytes(v.free_bytes),
+                    if btrfs {
+                        "A btrfs root can be shrunk while it runs, if the disk has no room left."
+                    } else {
+                        "This filesystem cannot be shrunk while it runs, so NoFlash needs unallocated space on the disk."
+                    }
+                ),
+            ));
+        }
+        Err(e) => items.push(CheckItem::from_error(platform::SYSTEM_VOLUME, &e)),
+    }
+    items.push(match s.disk.plan(isos, s.mode) {
+        Ok(plan) => {
+            let total = plan.total_bytes();
+            let v = &plan.source_volume;
+            if platform::plan_shrinks_volume(v) {
+                CheckItem::new(
+                    "Free space",
+                    Status::Pass,
+                    format!(
+                        "No unallocated space is big enough, so NoFlash will shrink the root btrfs (it can give up {}). The installer needs about {}.",
+                        format_bytes(v.max_shrink_bytes.unwrap_or(0)),
+                        format_bytes(total)
+                    ),
+                )
+            } else {
+                CheckItem::new(
+                    "Free space",
+                    Status::Pass,
+                    format!(
+                        "The disk has enough unallocated space. NoFlash will use about {} of it and shrink nothing.",
+                        format_bytes(total)
+                    ),
+                )
+            }
+        }
+        Err(e @ (Error::Unsupported(_) | Error::InsufficientSpace { .. } | Error::InvalidIso(_))) => {
+            CheckItem::new("Free space", Status::Fail, describe_error(&e))
+        }
+        Err(e) => CheckItem::from_error("Free space", &e),
+    });
 }
 
 fn names(isos: &[&IsoImage]) -> String {

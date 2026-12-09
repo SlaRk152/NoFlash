@@ -2,6 +2,7 @@
 //! Owner: UI agent. Touch only files under `crates/app/src/ui/`.
 
 mod checks;
+mod platform;
 mod screens;
 mod services_ref;
 mod theme;
@@ -583,12 +584,17 @@ impl App {
             Message::Elevated(result) => match result {
                 Ok(crate::elevate::Outcome::Started) => return iced::exit(),
                 Ok(crate::elevate::Outcome::Cancelled) => {
-                    self.elevate_note = Some(
-                        "No problem, nothing was changed. NoFlash stays open without administrator rights.".into(),
-                    );
+                    self.elevate_note = Some(format!(
+                        "No problem, nothing was changed. NoFlash stays open without {}.",
+                        platform::RIGHTS
+                    ));
                 }
                 Ok(crate::elevate::Outcome::Failed(e)) => {
-                    self.elevate_note = Some(format!("Windows could not restart NoFlash as administrator: {e}"));
+                    self.elevate_note = Some(if platform::LINUX {
+                        format!("NoFlash could not restart with root rights: {e}")
+                    } else {
+                        format!("Windows could not restart NoFlash as administrator: {e}")
+                    });
                 }
                 Err(e) => self.elevate_note = Some(e.message),
             },

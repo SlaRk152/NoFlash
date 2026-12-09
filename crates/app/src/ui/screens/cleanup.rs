@@ -5,7 +5,7 @@ use iced::Element;
 use noflash_core::ExecutionMode;
 
 use crate::ui::util::format_bytes;
-use crate::ui::{theme, widgets, App, CleanupState, Message};
+use crate::ui::{platform, theme, widgets, App, CleanupState, Message};
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let back = button("Back").style(theme::secondary).padding([8, 16]).on_press(Message::Go(app.cleanup_return));
@@ -19,7 +19,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 if dry {
                     "Dry run: nothing was really removed because nothing was really created."
                 } else {
-                    "The NoFlash boot entries and partitions were removed. You can extend C: again in Disk Management."
+                    platform::pick(
+                        "The NoFlash boot entries and partitions were removed. You can extend C: again in Disk Management.",
+                        "The NoFlash boot entries and partitions were removed. A btrfs root that NoFlash shrank was grown back.",
+                    )
                 },
                 theme::good(),
             ));
@@ -32,7 +35,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
             page = page.push(widgets::card(
                 column![
                     widgets::heading("Clean up", "Remove what NoFlash added."),
-                    text("NoFlash has no record of an install from this session, so there is nothing it can safely remove from here. If an earlier run left a NOFLASH partition, delete it in Windows Disk Management and remove the boot entry in your firmware settings.").size(14),
+                    text(platform::pick(
+                        "NoFlash has no record of an install from this session, so there is nothing it can safely remove from here. If an earlier run left a NOFLASH partition, delete it in Windows Disk Management and remove the boot entry in your firmware settings.",
+                        "NoFlash has no record of an install from this session, so there is nothing it can safely remove from here. If an earlier run left a NOFLASH partition, delete it with a partition tool (for example GParted) and remove the boot entry with efibootmgr or in your firmware settings.",
+                    )).size(14),
                 ]
                 .spacing(12),
             ));
@@ -49,7 +55,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
             }
             page = page.push(widgets::card(
                 column![
-                    widgets::heading("Clean up", "This removes what NoFlash added. Windows and your files are not touched."),
+                    widgets::heading(
+                        "Clean up",
+                        platform::pick(
+                            "This removes what NoFlash added. Windows and your files are not touched.",
+                            "This removes what NoFlash added. Your system and your files are not touched.",
+                        ),
+                    ),
                     removal_list(l),
                     checkbox(app.cleanup_confirmed)
                         .label("I understand the NoFlash partitions and everything on them will be deleted.")

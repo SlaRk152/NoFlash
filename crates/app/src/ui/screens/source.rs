@@ -20,7 +20,7 @@ pub fn is_offerable(r: &DistroRelease) -> bool {
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let can_use = !app.inspecting && !app.path_input.trim().is_empty();
-    let mut input = text_input("C:\\Users\\you\\Downloads\\linux.iso", &app.path_input)
+    let mut input = text_input(crate::ui::platform::ISO_PATH_HINT, &app.path_input)
         .on_input(Message::PathChanged)
         .style(theme::input)
         .padding(10);

@@ -344,6 +344,7 @@ mod linux_impl {
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
+            .truncate(false)
             .mode(0o644)
             .open(&path)
             .map_err(|e| describe("writing UEFI variable failed", &e))?;

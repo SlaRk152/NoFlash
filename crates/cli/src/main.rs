@@ -62,7 +62,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("no ISO given".into());
     }
 
-    let disk = noflash_disk::WindowsDiskManager;
+    let disk = noflash_disk::PlatformDiskManager::default();
     let iso = noflash_disk::IsoUnpacker;
     let boot = noflash_boot::UefiBootManager::default();
 
@@ -76,6 +76,10 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut plan = disk.plan(&images, mode).map_err(|e| e.to_string())?;
     plan.boot_first = first;
     println!("mode: {mode:?}, bitlocker suspend: {}", plan.suspend_bitlocker);
+    println!(
+        "root: {:?} {} bytes, free {}, max shrink {:?}",
+        plan.source_volume.filesystem, plan.source_volume.size_bytes, plan.source_volume.free_bytes, plan.source_volume.max_shrink_bytes
+    );
     for (n, s) in plan.slots.iter().enumerate() {
         println!("slot {n}: {} -> label {} ({} MiB)", s.name, s.label, s.partition_bytes >> 20);
     }
@@ -112,7 +116,11 @@ fn download(rest: &[String]) -> Result<(), String> {
     use noflash_core::distro::{Downloader, Verifier};
     let id = rest.first().ok_or("download needs a distribution id (see list)")?;
     let dir = rest.get(1).map(PathBuf::from).unwrap_or_else(|| {
-        std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Downloads").join("NoFlash")
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join("Downloads")
+            .join("NoFlash")
     });
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let release = releases()?.into_iter().find(|r| &r.id == id).ok_or(format!("no distribution {id}"))?;

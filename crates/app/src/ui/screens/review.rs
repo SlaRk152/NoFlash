@@ -8,7 +8,7 @@ use noflash_core::ExecutionMode;
 
 use crate::ui::util::{file_name, format_bytes};
 use crate::ui::widgets::{self, Segment};
-use crate::ui::{theme, App, Loadable, Message, Screen};
+use crate::ui::{platform, theme, App, Loadable, Message, Screen};
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let back = button("Back").style(theme::secondary).padding([8, 16]).on_press(Message::Go(Screen::Check));
@@ -41,10 +41,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
 fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>) -> Element<'a, Message> {
     let v = &plan.source_volume;
-    let drive = v.drive_letter.map(|c| format!("{c}:")).unwrap_or_else(|| "System drive".into());
+    let drive = platform::volume_name(v.drive_letter);
     let used = v.size_bytes.saturating_sub(v.free_bytes);
     let total = plan.total_bytes();
-    let new = total.min(v.free_bytes);
+    // On Linux the new partitions may come from unallocated space: the root volume stays as it is.
+    let shrinks = platform::plan_shrinks_volume(v);
+    let new = if shrinks { total.min(v.free_bytes) } else { 0 };
     let many = plan.slots.len() > 1;
     let dry = plan.mode == ExecutionMode::DryRun;
 
@@ -72,27 +74,38 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
         PartitionStyle::Gpt => "GPT",
         PartitionStyle::Mbr => "MBR",
     };
-    let mut changes = vec![format!(
-        "Shrink {drive} by {}, from {} to {}.",
-        format_bytes(total),
-        format_bytes(v.size_bytes),
-        format_bytes(v.size_bytes.saturating_sub(total))
-    )];
+    let mut changes = vec![if !shrinks {
+        format!("Keep {drive} as it is. The new partitions use {} of unallocated disk space.", format_bytes(total))
+    } else if platform::LINUX {
+        format!(
+            "Shrink the root filesystem ({}) and its partition by {}, from {} to {}.",
+            v.filesystem.as_deref().unwrap_or("btrfs"),
+            format_bytes(total),
+            format_bytes(v.size_bytes),
+            format_bytes(v.size_bytes.saturating_sub(total))
+        )
+    } else {
+        format!(
+            "Shrink {drive} by {}, from {} to {}.",
+            format_bytes(total),
+            format_bytes(v.size_bytes),
+            format_bytes(v.size_bytes.saturating_sub(total))
+        )
+    }];
+    let place = platform::disk_phrase(v.disk_number, style);
     for slot in &plan.slots {
         let iso_name = file_name(&slot.iso.path);
         if many {
             changes.push(format!(
-                "Create a new {} FAT32 partition named {} on disk {} ({style}) and copy the contents of {iso_name} onto it.",
+                "Create a new {} FAT32 partition named {} {place} and copy the contents of {iso_name} onto it.",
                 format_bytes(slot.partition_bytes),
-                slot.label,
-                v.disk_number
+                slot.label
             ));
         } else {
             changes.push(format!(
-                "Create a new {} FAT32 partition named {} on disk {} ({style}).",
+                "Create a new {} FAT32 partition named {} {place}.",
                 format_bytes(slot.partition_bytes),
-                slot.label,
-                v.disk_number
+                slot.label
             ));
             changes.push(format!("Copy the contents of {iso_name} onto that partition."));
         }
@@ -127,10 +140,11 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
         widgets::card(
             column![
                 text("What stays the same").size(16).font(theme::semibold()),
-                text(if many {
-                    "The next restart starts the image you chose, once. After that, the computer starts Windows as usual: Windows stays the default and your files are not touched. The other images stay in the firmware boot menu, so you can pick them there or change the choice on the next screen. You can undo everything with Clean up."
-                } else {
-                    "The next restart starts the installer once. After that, the computer starts Windows as usual: Windows stays the default and your files are not touched. You can undo everything with Clean up."
+                text(match (many, platform::LINUX) {
+                    (true, false) => "The next restart starts the image you chose, once. After that, the computer starts Windows as usual: Windows stays the default and your files are not touched. The other images stay in the firmware boot menu, so you can pick them there or change the choice on the next screen. You can undo everything with Clean up.",
+                    (false, false) => "The next restart starts the installer once. After that, the computer starts Windows as usual: Windows stays the default and your files are not touched. You can undo everything with Clean up.",
+                    (true, true) => "The next restart starts the image you chose, once. After that, the computer starts your current system as usual: it stays the default and your files are not touched. The other images stay in the firmware boot menu, so you can pick them there or change the choice on the next screen. You can undo everything with Clean up.",
+                    (false, true) => "The next restart starts the installer once. After that, the computer starts your current system as usual: it stays the default and your files are not touched. You can undo everything with Clean up.",
                 })
                 .size(14),
             ]

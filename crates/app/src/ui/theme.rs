@@ -231,7 +231,19 @@ pub fn iced_theme(kind: ThemeKind) -> Theme {
 // ---- Saved choice (best effort) ----
 
 fn settings_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("NoFlash").join("theme.txt"))
+    #[cfg(target_os = "linux")]
+    {
+        // $XDG_CONFIG_HOME/noflash, else ~/.config/noflash.
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+        Some(base.join("noflash").join("theme.txt"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("NoFlash").join("theme.txt"))
+    }
 }
 
 pub fn load_saved() -> ThemeKind {

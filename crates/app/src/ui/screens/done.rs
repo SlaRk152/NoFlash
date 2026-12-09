@@ -6,7 +6,7 @@ use iced::Element;
 use crate::ui::util::format_bytes;
 use noflash_core::ExecutionMode;
 
-use crate::ui::{theme, widgets, App, DoneState, Message};
+use crate::ui::{platform, theme, widgets, App, DoneState, Message};
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let dry = app.services.mode == ExecutionMode::DryRun;
@@ -20,7 +20,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
             } else {
                 (
                     "Ready to install",
-                    "Restart your computer to start the installer. It will start once; after that, Windows is the default again. Save your work first.",
+                    if platform::LINUX {
+                        "Restart your computer to start the installer. It will start once; after that, your current system is the default again. Save your work first."
+                    } else {
+                        "Restart your computer to start the installer. It will start once; after that, Windows is the default again. Save your work first."
+                    },
                 )
             };
             column![

@@ -39,11 +39,16 @@ pub fn describe_error(err: &Error) -> String {
         ),
         Error::SignatureInvalid(e) => format!("The signature check failed: {e}. The file was not trusted."),
         Error::InsufficientSpace { needed, available } => format!(
-            "Not enough free space on the system drive: {} needed, {} available.",
+            "Not enough free space on the {}: {} needed, {} available.",
+            if super::platform::LINUX { "root filesystem" } else { "system drive" },
             format_bytes(*needed),
             format_bytes(*available)
         ),
-        Error::NotElevated => "NoFlash needs administrator rights for this step. Restart it with \"Run as administrator\".".into(),
+        Error::NotElevated => if super::platform::LINUX {
+            "NoFlash needs root rights for this step. Restart it with root rights, for example with \"sudo noflash\".".into()
+        } else {
+            "NoFlash needs administrator rights for this step. Restart it with \"Run as administrator\".".into()
+        },
         Error::NotUefi => "This computer is not started in UEFI mode, so a one-time boot entry cannot be created.".into(),
         Error::BitLockerEnabled => "BitLocker is turned on for the system drive and could not be suspended. Suspend it in Windows first.".into(),
         Error::Unsupported(e) => format!("This is not supported: {e}."),

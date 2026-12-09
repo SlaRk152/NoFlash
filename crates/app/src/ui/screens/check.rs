@@ -6,7 +6,7 @@ use iced::{Center, Color, Element, Fill};
 use noflash_core::ExecutionMode;
 
 use crate::ui::checks::{can_continue, needs_admin, Status};
-use crate::ui::{theme, widgets, App, Message, Screen};
+use crate::ui::{platform, theme, widgets, App, Message, Screen};
 
 fn style_of(status: Status) -> (&'static str, Color) {
     match status {
@@ -66,12 +66,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
         ));
     }
     if let Some(note) = &app.elevate_note {
-        page = page.push(widgets::notice::<Message>("Administrator rights", note.as_str(), theme::warn()));
+        page = page.push(widgets::notice::<Message>(platform::ADMIN_TITLE, note.as_str(), theme::warn()));
     }
     let needs_admin = app.checks.as_ref().is_some_and(|c| needs_admin(c));
     if needs_admin {
         page = page.push(
-            button("Restart as administrator")
+            button(platform::RESTART_ELEVATED)
                 .style(theme::primary)
                 .padding([8, 18])
                 .on_press(Message::Elevate { real: false }),
@@ -85,7 +85,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
         if app.switch_real_open {
             practice = practice.push(widgets::notice::<Message>(
                 "Switch to real mode?",
-                "Real mode will shrink your C: drive and write a new boot entry. NoFlash asks for administrator rights and restarts. Back up your files first.",
+                platform::pick(
+                    "Real mode will shrink your C: drive and write a new boot entry. NoFlash asks for administrator rights and restarts. Back up your files first.",
+                    "Real mode will create new partitions on your disk (from unallocated space, or by shrinking a btrfs root filesystem) and write a new boot entry. NoFlash asks for root rights and restarts. Back up your files first.",
+                ),
                 theme::bad(),
             ));
             practice = practice.push(

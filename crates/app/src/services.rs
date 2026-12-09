@@ -31,7 +31,7 @@ impl AppServices {
             catalog: Arc::new(noflash_downloader::BuiltinCatalog::online()),
             downloader: Arc::new(noflash_downloader::HttpDownloader),
             verifier: Arc::new(noflash_downloader::ChecksumVerifier),
-            disk: Arc::new(noflash_disk::WindowsDiskManager),
+            disk: Arc::new(noflash_disk::PlatformDiskManager::default()),
             iso: Arc::new(noflash_disk::IsoUnpacker),
             boot: boot.clone(),
             boot_guard: boot,
