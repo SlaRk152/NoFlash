@@ -5,16 +5,20 @@ Install Linux without a USB stick.
 NoFlash takes an ISO image (your own, or a popular Linux distribution it
 downloads from the official site), makes room on the system drive, creates a
 small FAT32 partition, unpacks the image there and tells the UEFI firmware to
-boot it **once**. After the installer, the computer boots Windows as usual.
+boot it **once**. After the installer, the computer boots your current system
+(Windows or Linux) as usual.
 
-> **Status:** early skeleton. Disk and boot operations are not implemented and
-> the app runs in dry-run mode only. Do not use it on a computer with data you
-> care about yet.
+> **Status:** experimental. The app starts in dry-run (practice) mode; real disk
+> and firmware changes need `--real` and have only been tested in virtual machines
+> and on one laptop. Back up your data first.
 
 ## Platforms
 
-- Windows 10/11, UEFI, GPT disks: first target.
-- Linux: later.
+- Windows 10/11, UEFI, GPT disks.
+- Linux, UEFI, GPT disks. The same app (iced GUI) and `noflash-cli`. Room for the
+  installer comes from unallocated space on the disk, or from shrinking a **btrfs**
+  root filesystem while it runs. An ext4 or XFS root (or root on LUKS/LVM) cannot be
+  shrunk while Linux runs from it, so there NoFlash needs unallocated space.
 
 ## Layout
 
@@ -25,6 +29,7 @@ boot it **once**. After the installer, the computer boots Windows as usual.
 | `noflash-disk` | `crates/disk` | Shrink volume, create and format FAT32 partition, unpack ISO |
 | `noflash-boot` | `crates/boot` | UEFI boot entry and `BootNext` |
 | `noflash` | `crates/app` | The application: iced UI and wiring |
+| `noflash-cli` | `crates/cli` | Command-line driver of the same pipeline (VM tests, terminals) |
 
 Modules talk only through the traits in `noflash-core`. See
 [docs/OWNERSHIP.md](docs/OWNERSHIP.md) for who changes which files.
@@ -40,6 +45,23 @@ cargo build
 cargo test
 cargo run -p noflash
 ```
+
+### Linux
+
+Build needs a C compiler, `pkg-config` and the OpenSSL headers. On Fedora:
+
+```
+sudo dnf install gcc pkgconf openssl-devel libxkbcommon-devel wayland-devel libX11-devel
+```
+
+(Debian/Ubuntu: `build-essential pkg-config libssl-dev libxkbcommon-dev libwayland-dev libx11-dev`.)
+
+At run time NoFlash uses `sfdisk`, `partx`, `resizepart`, `wipefs`, `lsblk`, `findmnt`
+(util-linux), `mkfs.vfat` (dosfstools) and, for a btrfs root, `btrfs` (btrfs-progs).
+The GUI also needs the usual X11/Wayland libraries (libxkbcommon-x11, libXcursor,
+libXi, libXrandr, Mesa). Disk and firmware changes need root: the app restarts itself
+through `pkexec`, or run `sudo noflash --real`. A desktop entry is in
+`packaging/linux/noflash.desktop` (icon: `crates/app/assets/icon/noflash.svg`).
 
 ## Safety rules
 
