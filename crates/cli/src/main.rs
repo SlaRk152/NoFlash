@@ -203,7 +203,12 @@ fn remove(rest: &[String]) -> Result<(), String> {
     let disk = noflash_disk::PlatformDiskManager::default();
     let boot = noflash_boot::UefiBootManager::default();
     let report = noflash_core::pipeline::remove_installed(&boot, &disk, &selected, mode);
-    println!("removed {} of {}", report.removed.len(), selected.len());
+    println!(
+        "{} {} of {}",
+        if mode == ExecutionMode::Real { "removed" } else { "would remove" },
+        report.removed.len(),
+        selected.len()
+    );
     match report.error {
         Some(e) => Err(e.to_string()),
         None => Ok(()),

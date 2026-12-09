@@ -244,6 +244,10 @@ impl DiskManager for LinuxDiskManager {
         let Some(part) = p.layout.parts.iter().find(|x| x.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(guid))) else {
             return Ok(None);
         };
+        // Only a partition that looks like NoFlash's: our GPT name and a FAT file system.
+        if !layout::is_noflash_name(part.name.as_deref()) || fs_type(&part.node) != "vfat" {
+            return Ok(None);
+        }
         Ok(Some(layout::prepared_from_part(&p.layout, part, &fs_label(&part.node))))
     }
 

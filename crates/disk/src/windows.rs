@@ -290,7 +290,7 @@ impl DiskManager for WindowsDiskManager {
              if ($p) {{\n\
                $d = Get-Disk -Number $p.DiskNumber\n\
                $v = try {{ $p | Get-Volume }} catch {{ $null }}\n\
-               \"found=1\"\n\"disk=$($p.DiskNumber)\"\n\"partition=$($p.PartitionNumber)\"\n\"offset=$($p.Offset)\"\n\"size=$($p.Size)\"\n\
+               \"type=$($p.GptType)\"\n\"fs=$($v.FileSystem)\"\n\"found=1\"\n\"disk=$($p.DiskNumber)\"\n\"partition=$($p.PartitionNumber)\"\n\"offset=$($p.Offset)\"\n\"size=$($p.Size)\"\n\
                \"guid=$($p.Guid)\"\n\"letter=$($p.DriveLetter)\"\n\"label=$($v.FileSystemLabel)\"\n\"sector=$($d.LogicalSectorSize)\"\n\
              }}",
             ps::quote(&braced)
@@ -302,6 +302,11 @@ impl DiskManager for WindowsDiskManager {
 /// Reads the output of the lookup script. `None` when the partition was not found.
 pub(crate) fn parse_found_partition(kv: &Kv) -> Option<PreparedPartition> {
     kv.str("found")?;
+    // Only a basic data partition with FAT32 looks like NoFlash's (not the ESP, recovery or system).
+    let basic = kv.str("type").is_some_and(|t| t.trim_matches(['{', '}']).eq_ignore_ascii_case(BASIC_DATA.trim_matches(['{', '}'])));
+    if !basic || !kv.str("fs").is_some_and(|f| f.eq_ignore_ascii_case("FAT32")) {
+        return None;
+    }
     Some(PreparedPartition {
         disk_number: kv.num("disk").ok()?,
         partition_number: kv.num("partition").ok()?,
@@ -454,18 +459,23 @@ mod tests {
 
     #[test]
     fn parses_found_partition() {
-        let kv = Kv(ps::parse_kv("found=1\ndisk=0\npartition=5\noffset=1048576\nsize=2097152\nguid={AAAA}\nletter=E\nlabel=ARCH\nsector=512\n"));
+        let kv = Kv(ps::parse_kv("found=1\ntype={EBD0A0A2-B9E5-4433-87C0-68B6B72699C7}\nfs=FAT32\ndisk=0\npartition=5\noffset=1048576\nsize=2097152\nguid={AAAA}\nletter=E\nlabel=ARCH\nsector=512\n"));
         let p = parse_found_partition(&kv).unwrap();
         assert_eq!((p.partition_number, p.offset_bytes, p.size_bytes), (5, 1_048_576, 2_097_152));
         assert_eq!(p.mount_path, PathBuf::from("E:\\"));
         assert_eq!(p.label, "ARCH");
         assert_eq!(p.mode, ExecutionMode::Real);
         // No letter, no volume: still found, with empty label and path.
-        let kv = Kv(ps::parse_kv("found=1\ndisk=0\npartition=5\noffset=1\nsize=2\nguid={A}\nletter=\nlabel=\nsector=4096\n"));
+        let kv = Kv(ps::parse_kv("found=1\ntype={EBD0A0A2-B9E5-4433-87C0-68B6B72699C7}\nfs=FAT32\ndisk=0\npartition=5\noffset=1\nsize=2\nguid={A}\nletter=\nlabel=\nsector=4096\n"));
         let p = parse_found_partition(&kv).unwrap();
         assert_eq!((p.label.as_str(), p.sector_size), ("", 4096));
         assert!(p.mount_path.as_os_str().is_empty());
         assert!(parse_found_partition(&Kv(ps::parse_kv("noise\n"))).is_none());
+        // The EFI system partition (FAT32, but another type) and NTFS data are not ours.
+        let esp = "found=1\ntype={c12a7328-f81f-11d2-ba4b-00a0c93ec93b}\nfs=FAT32\ndisk=0\npartition=1\noffset=1\nsize=2\nguid={A}\n";
+        assert!(parse_found_partition(&Kv(ps::parse_kv(esp))).is_none());
+        let ntfs = "found=1\ntype={ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}\nfs=NTFS\ndisk=0\npartition=1\noffset=1\nsize=2\nguid={A}\n";
+        assert!(parse_found_partition(&Kv(ps::parse_kv(ntfs))).is_none());
     }
 
     #[test]

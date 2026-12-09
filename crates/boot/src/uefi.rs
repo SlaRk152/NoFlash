@@ -117,6 +117,14 @@ pub(crate) fn remove_with(vars: &dyn FirmwareVars, entry: &BootEntry) -> Result<
     if vars.get("BootNext")?.as_deref() == Some(&entry.id.to_le_bytes()[..]) {
         vars.delete("BootNext")?;
     }
+    // Firmware or other tools may have put the entry into BootOrder: take it out again.
+    if let Some(raw) = vars.get("BootOrder")? {
+        let order: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        if order.contains(&entry.id) {
+            let kept: Vec<u8> = order.iter().filter(|&&i| i != entry.id).flat_map(|i| i.to_le_bytes()).collect();
+            vars.set("BootOrder", &kept)?;
+        }
+    }
     Ok(())
 }
 
@@ -237,7 +245,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::firmware::{MemoryVars, PlannedWrite};
+    use crate::firmware::{DryRunVars, MemoryVars, PlannedWrite};
 
     fn partition(mode: ExecutionMode) -> PreparedPartition {
         PreparedPartition {
@@ -369,5 +377,21 @@ mod tests {
         assert_eq!((t.start_lba, t.size_lba, t.partition_number), (p.offset_bytes / 512, p.size_bytes / 512, p.partition_number));
         assert_eq!(ours.entry.loader_path, DEFAULT_LOADER);
         assert!(found.iter().all(|f| f.entry.description.starts_with("NoFlash")));
+    }
+
+    #[test]
+    fn remove_drops_the_id_from_boot_order_and_dry_run_only_records() {
+        let v = MemoryVars::default();
+        let p = partition(ExecutionMode::Real);
+        let e = add_entry_with(&v, &p, "NoFlash: arch", &[]).unwrap();
+        v.set("BootOrder", &[3, 0, e.id as u8, 0, 1, 0]).unwrap();
+        // A dry run records the rewrite and leaves the store alone.
+        let dry = DryRunVars::new(&v);
+        remove_with(&dry, &e).unwrap();
+        assert!(dry.writes.lock().unwrap().iter().any(|w| matches!(w, PlannedWrite::Set { name, value } if name == "BootOrder" && value == &[3, 0, 1, 0])));
+        assert_eq!(v.get("BootOrder").unwrap().unwrap(), vec![3, 0, e.id as u8, 0, 1, 0]);
+        remove_with(&v, &e).unwrap();
+        assert_eq!(v.get("BootOrder").unwrap().unwrap(), vec![3, 0, 1, 0]);
+        assert!(v.get(&load_option::boot_var_name(e.id)).unwrap().is_none());
     }
 }
