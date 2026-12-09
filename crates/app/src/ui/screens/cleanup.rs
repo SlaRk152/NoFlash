@@ -20,7 +20,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     "Dry run: nothing was really removed because nothing was really created."
                 } else {
                     platform::pick(
-                        "The NoFlash boot entries and partitions were removed. You can extend C: again in Disk Management.",
+                        "The NoFlash boot entries and partitions were removed and the space went back to C:.",
                         "The NoFlash boot entries and partitions were removed. A btrfs root that NoFlash shrank was grown back.",
                     )
                 },

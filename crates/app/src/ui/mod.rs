@@ -36,7 +36,9 @@ pub fn run(services: AppServices) -> iced::Result {
         .default_font(theme::DEFAULT_FONT)
         .theme(|app: &App| -> Theme { theme::iced_theme(app.theme_kind) })
         .window(iced::window::Settings {
-            size: iced::Size::new(980.0, 720.0),
+            // Fits a 1080p screen at 150% scaling (1280x720 logical, minus the taskbar).
+            size: iced::Size::new(940.0, 620.0),
+            min_size: Some(iced::Size::new(720.0, 520.0)),
             icon: iced::window::icon::from_rgba(
                 include_bytes!("../../assets/icon/noflash-64.rgba").to_vec(),
                 64,
