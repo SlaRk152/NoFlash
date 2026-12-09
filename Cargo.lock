@@ -2539,6 +2539,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "noflash-cli"
+version = "0.1.0"
+dependencies = [
+ "noflash-boot",
+ "noflash-core",
+ "noflash-disk",
+]
+
+[[package]]
 name = "noflash-core"
 version = "0.1.0"
 dependencies = [
