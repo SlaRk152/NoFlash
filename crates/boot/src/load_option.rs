@@ -93,6 +93,56 @@ pub fn description(option: &[u8]) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
+/// The inverse of [`parse_guid`]: canonical lower-case text from the on-disk byte order.
+pub fn format_guid(sig: &[u8; 16]) -> String {
+    let b = sig;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Reads the `HD(...)` node (GPT partitions only) and the file path of an `EFI_LOAD_OPTION`
+/// that [`encode`] could have written. `None` for anything else or malformed bytes.
+pub fn decode_target(option: &[u8]) -> Option<(HardDrive, Option<String>)> {
+    let dp_len = usize::from(u16::from_le_bytes([*option.get(4)?, *option.get(5)?]));
+    let rest = option.get(6..)?;
+    let units: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+    let dp_start = units.len() * 2 + 2;
+    let dp = rest.get(dp_start..dp_start.checked_add(dp_len)?)?;
+    let mut hd = None;
+    let mut path = None;
+    let mut at = 0;
+    while at + 4 <= dp.len() {
+        let (ty, sub) = (dp[at], dp[at + 1]);
+        let len = usize::from(u16::from_le_bytes([dp[at + 2], dp[at + 3]]));
+        if len < 4 || at + len > dp.len() {
+            return None;
+        }
+        let body = &dp[at + 4..at + len];
+        match (ty, sub) {
+            (0x04, 0x01) if len == 42 && body[36] == 0x02 && body[37] == 0x02 => {
+                let mut sig = [0u8; 16];
+                sig.copy_from_slice(&body[20..36]);
+                hd = Some(HardDrive {
+                    partition_number: u32::from_le_bytes(body[0..4].try_into().ok()?),
+                    start_lba: u64::from_le_bytes(body[4..12].try_into().ok()?),
+                    size_lba: u64::from_le_bytes(body[12..20].try_into().ok()?),
+                    signature: sig,
+                });
+            }
+            (0x04, 0x04) => {
+                let u: Vec<u16> = body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&x| x != 0).collect();
+                path = String::from_utf16(&u).ok();
+            }
+            (0x7F, _) => break,
+            _ => {}
+        }
+        at += len;
+    }
+    Some((hd?, path))
+}
+
 /// `Boot0007` style variable name.
 pub fn boot_var_name(id: u16) -> String {
     format!("Boot{id:04X}")
@@ -141,6 +191,25 @@ mod tests {
         assert_eq!(opt.len(), 6 + desc_len + dp_len);
         assert_eq!(description(&opt).as_deref(), Some("NoFlash installer"));
         assert_eq!(description(&[1, 0, 0, 0, 0, 0, b'A', 0]), None);
+    }
+
+    #[test]
+    fn target_roundtrip() {
+        let g = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+        let hd = HardDrive { partition_number: 7, start_lba: 123456, size_lba: 654321, signature: parse_guid(g).unwrap() };
+        let opt = encode("NoFlash: x", &hd, r"\EFI\BOOT\BOOTX64.EFI");
+        let (got, path) = decode_target(&opt).unwrap();
+        assert_eq!(got, hd);
+        assert_eq!(path.as_deref(), Some(r"\EFI\BOOT\BOOTX64.EFI"));
+        assert_eq!(format_guid(&got.signature), g);
+        // Truncated or foreign data decodes to nothing.
+        assert!(decode_target(&opt[..opt.len() - 10]).is_none());
+        assert!(decode_target(&[1, 0, 0, 0, 0, 0]).is_none());
+        // A device path without an HD node (some other entry) gives nothing.
+        let mut other = opt.clone();
+        let hd_at = 6 + ("NoFlash: x".len() + 1) * 2;
+        other[hd_at + 1] = 0x02;
+        assert!(decode_target(&other).is_none());
     }
 
     #[test]

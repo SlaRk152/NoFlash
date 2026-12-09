@@ -119,6 +119,7 @@ pub fn run(s: &Services, isos: &[IsoImage]) -> Vec<CheckItem> {
     items.push(image_type(isos));
     items.push(uefi_check(isos));
     items.push(fat32_check(isos));
+    items.extend(label_check(isos));
 
     items
 }
@@ -268,6 +269,25 @@ fn uefi_check(isos: &[IsoImage]) -> CheckItem {
     }
 }
 
+/// A warning for images whose volume label FAT32 cannot hold: the boot menu is pointed at the
+/// new label, but an image that looks for its own label from inside (NixOS) will not start.
+fn label_check(isos: &[IsoImage]) -> Option<CheckItem> {
+    let bad: Vec<&IsoImage> = isos
+        .iter()
+        .filter(|i| i.volume_label.as_deref().is_some_and(|l| !noflash_disk::windows::fits_fat_label(l)))
+        .collect();
+    let first = bad.first()?;
+    let label = first.volume_label.as_deref().unwrap_or_default();
+    let prefix = if isos.len() == 1 { String::new() } else { format!("{}: ", names(&bad)) };
+    Some(CheckItem::new(
+        "Volume label",
+        Status::Warn,
+        format!(
+            "{prefix}This image is labelled {label}, which FAT32 cannot hold. NoFlash points the boot menu at the new label, but some images (NixOS) look for their label from inside and will not start."
+        ),
+    ))
+}
+
 fn fat32_check(isos: &[IsoImage]) -> CheckItem {
     let bad: Vec<&IsoImage> = isos.iter().filter(|i| i.largest_file_bytes >= FAT32_LIMIT).collect();
     if bad.is_empty() {
@@ -287,5 +307,30 @@ fn fat32_check(isos: &[IsoImage]) -> CheckItem {
                 format_bytes(bad.iter().map(|i| i.largest_file_bytes).max().unwrap_or(0))
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn iso(label: Option<&str>) -> IsoImage {
+        IsoImage {
+            path: "x.iso".into(),
+            size_bytes: 1,
+            volume_label: label.map(str::to_owned),
+            kind: IsoKind::Linux,
+            uefi_bootable: true,
+            largest_file_bytes: 1,
+        }
+    }
+
+    #[test]
+    fn long_or_odd_labels_warn() {
+        assert!(label_check(&[iso(Some("ARCH_202612")), iso(None)]).is_none());
+        let w = label_check(&[iso(Some("nixos-minimal-26.11-x86_64"))]).unwrap();
+        assert_eq!(w.status, Status::Warn);
+        assert!(w.detail.contains("nixos-minimal-26.11-x86_64") && w.detail.contains("FAT32 cannot hold"));
+        assert!(label_check(&[iso(Some("lower"))]).is_some());
     }
 }

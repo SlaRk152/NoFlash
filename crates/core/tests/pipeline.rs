@@ -80,6 +80,10 @@ impl DiskManager for FakeDisk<'_> {
         self.log.push("suspend");
         if self.fail_suspend { Err(Error::Disk("suspend failed".into())) } else { Ok(()) }
     }
+    fn finish_partition(&self, p: &PreparedPartition, _: ExecutionMode) -> Result<()> {
+        self.log.push(format!("finish{}", p.partition_number - 5));
+        Ok(())
+    }
     fn remove(&self, p: &PreparedPartition, _: ExecutionMode) -> Result<()> {
         self.log.push(format!("remove{}", p.partition_number - 5));
         if self.fail_remove == Some(p.partition_number) { Err(Error::Disk("busy".into())) } else { Ok(()) }
@@ -201,10 +205,10 @@ fn runs_steps_in_order() {
     let log = Log::default();
     let (d, i, b) = (disk(&log), iso_fake(&log), boot(&log));
     let out = run(&d, &i, &b, &plan()).unwrap();
-    assert_eq!(log.get(), ["snapshot", "prepare0", "extract0@X0:NOFLASH", "add_entry7:NoFlash: ubuntu", "set_boot_next7"]);
+    assert_eq!(log.get(), ["snapshot", "prepare0", "extract0@X0:NOFLASH", "finish0", "add_entry7:NoFlash: ubuntu", "set_boot_next7"]);
     assert_eq!(out.slots.len(), 1);
     assert_eq!(out.boot_next, 0);
-    assert_eq!(out.slots[0].boot_entry.id, 7);
+    assert_eq!(out.slots[0].boot_entry.as_ref().unwrap().id, 7);
 }
 
 #[test]
@@ -225,7 +229,7 @@ fn suspends_bitlocker_after_extract_before_boot() {
     run(&d, &i, &b, &p).unwrap();
     assert_eq!(
         log.get(),
-        ["snapshot", "prepare0", "extract0@X0:NOFLASH", "suspend", "add_entry7:NoFlash: ubuntu", "set_boot_next7"]
+        ["snapshot", "prepare0", "extract0@X0:NOFLASH", "suspend", "finish0", "add_entry7:NoFlash: ubuntu", "set_boot_next7"]
     );
 }
 
@@ -255,13 +259,15 @@ fn two_slots_happy_path_call_order() {
             "prepare1",
             "extract0@X0:NOFLASH1",
             "extract1@X1:NOFLASH2",
+            "finish0",
+            "finish1",
             "add_entry7:NoFlash: ubuntu",
             "add_entry8:NoFlash: fedora",
             "set_boot_next8",
         ]
     );
-    assert_eq!(out.slots.iter().map(|s| s.boot_entry.id).collect::<Vec<_>>(), [7, 8]);
-    assert_eq!(out.slots.iter().map(|s| s.partition.partition_number).collect::<Vec<_>>(), [5, 6]);
+    assert_eq!(out.slots.iter().map(|s| s.boot_entry.as_ref().unwrap().id).collect::<Vec<_>>(), [7, 8]);
+    assert_eq!(out.slots.iter().map(|s| s.partition.as_ref().unwrap().partition_number).collect::<Vec<_>>(), [5, 6]);
     assert_eq!(out.boot_next, 1);
 }
 
@@ -354,4 +360,16 @@ fn cleanup_stops_at_first_error_and_reports_what_is_gone() {
     // Slot 1 (next to the system volume) goes first and fails; nothing was removed.
     assert!(report.error.is_some());
     assert!(report.removed.is_empty());
+}
+
+#[test]
+fn partitions_are_released_after_all_copies_and_before_boot_entries() {
+    let log = Log::default();
+    let (d, i, b) = (disk(&log), iso_fake(&log), boot(&log));
+    run(&d, &i, &b, &plan_of(&["ubuntu", "fedora"])).unwrap();
+    let all = log.get();
+    let pos = |needle: &str| all.iter().position(|l| l.starts_with(needle)).unwrap();
+    assert!(pos("extract1") < pos("finish0"));
+    assert!(pos("finish0") < pos("finish1"));
+    assert!(pos("finish1") < pos("add_entry"));
 }

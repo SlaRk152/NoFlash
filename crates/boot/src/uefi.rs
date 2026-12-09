@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use noflash_core::boot::{ENTRY_PREFIX, BootEntry, BootManager, BootMenuGuard, BootMenuSnapshot, MissingEntry, SecureBootState};
+use noflash_core::boot::{ENTRY_PREFIX, BootEntry, EntryTarget, FoundEntry, BootManager, BootMenuGuard, BootMenuSnapshot, MissingEntry, SecureBootState};
 use noflash_core::disk::PreparedPartition;
 use noflash_core::{Error, ExecutionMode, Result};
 
@@ -120,7 +120,45 @@ pub(crate) fn remove_with(vars: &dyn FirmwareVars, entry: &BootEntry) -> Result<
     Ok(())
 }
 
+/// Every NoFlash entry in the variable store, with the partition it points at.
+pub(crate) fn list_with(vars: &dyn FirmwareVars) -> Result<Vec<FoundEntry>> {
+    let order = vars.get("BootOrder")?.map(|b| b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>()).unwrap_or_default();
+    let mut ids: Vec<u16> = (0..MAX_PROBE).chain(order).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut out = Vec::new();
+    for id in ids {
+        let Some(raw) = vars.get(&load_option::boot_var_name(id))? else { continue };
+        let Some(description) = load_option::description(&raw) else { continue };
+        if !description.starts_with(ENTRY_PREFIX) {
+            continue;
+        }
+        let (target, loader) = match load_option::decode_target(&raw) {
+            Some((hd, loader)) => (
+                Some(EntryTarget {
+                    partition_guid: load_option::format_guid(&hd.signature),
+                    partition_number: hd.partition_number,
+                    start_lba: hd.start_lba,
+                    size_lba: hd.size_lba,
+                }),
+                loader,
+            ),
+            None => (None, None),
+        };
+        out.push(FoundEntry {
+            entry: BootEntry { id, description, loader_path: loader.unwrap_or_else(|| DEFAULT_LOADER.to_owned()) },
+            target,
+        });
+    }
+    Ok(out)
+}
+
 impl BootManager for UefiBootManager {
+    fn list_noflash_entries(&self) -> Result<Vec<FoundEntry>> {
+        // Reading needs administrator rights on Windows (the variable API says so itself).
+        list_with(&*self.vars)
+    }
+
     fn is_uefi(&self) -> Result<bool> {
         crate::sys::is_uefi()
     }
@@ -311,5 +349,25 @@ mod tests {
         let mut p = partition(ExecutionMode::Real);
         p.partition_guid = None;
         assert!(hard_drive(&p).is_err());
+    }
+
+    #[test]
+    fn lists_only_noflash_entries_with_their_partitions() {
+        let v = MemoryVars::default();
+        let mut p = partition(ExecutionMode::Real);
+        p.partition_guid = Some("{11111111-2222-3333-4444-555555555555}".into());
+        let e = add_entry_with(&v, &p, "NoFlash: arch", &[]).unwrap();
+        // A foreign entry and a broken one.
+        v.set("Boot0003", &load_option::encode("Windows Boot Manager", &hard_drive(&p).unwrap(), DEFAULT_LOADER)).unwrap();
+        v.set("Boot0009", &[1, 0, 0, 0, 0, 0, b'N', 0, b'o', 0, 0, 0]).unwrap();
+        let found = list_with(&v).unwrap();
+        assert_eq!(found.len(), 1);
+        let ours = found.iter().find(|f| f.entry.id == e.id).unwrap();
+        assert_eq!(ours.entry.description, "NoFlash: arch");
+        let t = ours.target.as_ref().unwrap();
+        assert_eq!(t.partition_guid, "11111111-2222-3333-4444-555555555555");
+        assert_eq!((t.start_lba, t.size_lba, t.partition_number), (p.offset_bytes / 512, p.size_bytes / 512, p.partition_number));
+        assert_eq!(ours.entry.loader_path, DEFAULT_LOADER);
+        assert!(found.iter().all(|f| f.entry.description.starts_with("NoFlash")));
     }
 }

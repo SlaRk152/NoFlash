@@ -606,6 +606,22 @@ pub fn build_plan(p: &Probe, isos: &[IsoImage], mode: ExecutionMode) -> Result<I
     })
 }
 
+/// An existing partition as core's `PreparedPartition`, for lookups after a restart.
+/// The mount path is where `prepare` would have mounted it (it may not be mounted now).
+pub fn prepared_from_part(l: &DiskLayout, part: &Part, label: &str) -> PreparedPartition {
+    PreparedPartition {
+        disk_number: disk_index(&l.device),
+        partition_number: part.number,
+        mount_path: mount_point(label),
+        partition_guid: part.uuid.as_deref().map(str::to_ascii_lowercase),
+        label: label.to_owned(),
+        offset_bytes: part.start,
+        size_bytes: part.size,
+        sector_size: u32::try_from(l.sector_size).unwrap_or(512),
+        mode: ExecutionMode::Real,
+    }
+}
+
 /// Where the partition of a slot is mounted: `/run/noflash/<label>`.
 pub fn mount_point(label: &str) -> PathBuf {
     let safe: String = label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
@@ -1163,6 +1179,17 @@ mod tests {
         let mut dos = probe("btrfs", Some(1), SFDISK);
         dos.layout.label = Some("dos".into());
         assert!(matches!(build_plan(&dos, &[iso(GIB, "X")], ExecutionMode::DryRun), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn existing_partition_as_prepared() {
+        let l = parse_sfdisk(SFDISK, 512).unwrap();
+        let p = prepared_from_part(&l, &l.parts[1], "ROOTLBL");
+        assert_eq!(p.partition_number, 2);
+        assert_eq!(p.offset_bytes, 1_230_848 * 512);
+        assert_eq!(p.partition_guid.as_deref(), Some("aaaaaaaa-0002-0002-0002-aaaaaaaaaaaa"));
+        assert_eq!(p.mode, ExecutionMode::Real);
+        assert_eq!(p.mount_path, mount_point("ROOTLBL"));
     }
 
     #[test]

@@ -147,10 +147,12 @@ pub(crate) fn build_plan(sys: &SystemVolume, isos: &[IsoImage], mode: ExecutionM
 /// upper-case letters, digits, `_` or `-`. Linux live images find their files by
 /// volume label (for example Arch uses `archisolabel=ARCH_202612`).
 fn valid_iso_label(iso: &IsoImage) -> Option<&str> {
-    match iso.volume_label.as_deref() {
-        Some(l) if !l.is_empty() && l.len() <= 11 && l.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'-') => Some(l),
-        _ => None,
-    }
+    iso.volume_label.as_deref().filter(|l| fits_fat_label(l))
+}
+
+/// Whether a volume label can be used as is for a NoFlash partition.
+pub fn fits_fat_label(l: &str) -> bool {
+    !l.is_empty() && l.len() <= 11 && l.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 /// Label for a single image: its own when valid, otherwise "NOFLASH".
@@ -279,6 +281,38 @@ impl DiskManager for WindowsDiskManager {
         }
         real::remove(partition)
     }
+
+    fn find_partition(&self, guid: &str) -> Result<Option<PreparedPartition>> {
+        let braced = format!("{{{}}}", guid.trim().trim_start_matches('{').trim_end_matches('}'));
+        let out = ps::run(&format!(
+            "$g = {}\n\
+             $p = Get-Partition | Where-Object {{ $_.Guid -eq $g }} | Select-Object -First 1\n\
+             if ($p) {{\n\
+               $d = Get-Disk -Number $p.DiskNumber\n\
+               $v = try {{ $p | Get-Volume }} catch {{ $null }}\n\
+               \"found=1\"\n\"disk=$($p.DiskNumber)\"\n\"partition=$($p.PartitionNumber)\"\n\"offset=$($p.Offset)\"\n\"size=$($p.Size)\"\n\
+               \"guid=$($p.Guid)\"\n\"letter=$($p.DriveLetter)\"\n\"label=$($v.FileSystemLabel)\"\n\"sector=$($d.LogicalSectorSize)\"\n\
+             }}",
+            ps::quote(&braced)
+        ))?;
+        Ok(parse_found_partition(&Kv(ps::parse_kv(&out))))
+    }
+}
+
+/// Reads the output of the lookup script. `None` when the partition was not found.
+pub(crate) fn parse_found_partition(kv: &Kv) -> Option<PreparedPartition> {
+    kv.str("found")?;
+    Some(PreparedPartition {
+        disk_number: kv.num("disk").ok()?,
+        partition_number: kv.num("partition").ok()?,
+        mount_path: kv.str("letter").map(|l| PathBuf::from(format!("{l}:\\"))).unwrap_or_default(),
+        partition_guid: kv.str("guid").map(str::to_owned),
+        label: kv.str("label").unwrap_or("").to_owned(),
+        offset_bytes: kv.num("offset").ok()?,
+        size_bytes: kv.num("size").ok()?,
+        sector_size: kv.num("sector").unwrap_or(512),
+        mode: ExecutionMode::Real,
+    })
 }
 
 /// The only code in this crate that changes disks. Never run it outside a VM until reviewed.
@@ -380,7 +414,7 @@ mod real {
         let kv = Kv(ps::parse_kv(&out));
         let same = kv.str("guid").is_some_and(|g| g.eq_ignore_ascii_case(guid))
             && kv.num::<u64>("size").ok() == Some(p.size_bytes)
-            && kv.str("label") == Some(p.label.as_str());
+            && kv.str("label").unwrap_or("") == p.label;
         if !same {
             return Err(Error::Disk("the partition does not match the NoFlash partition; not touching it".into()));
         }
@@ -416,6 +450,22 @@ mod tests {
             uefi_bootable: true,
             largest_file_bytes: 900 * MIB,
         }
+    }
+
+    #[test]
+    fn parses_found_partition() {
+        let kv = Kv(ps::parse_kv("found=1\ndisk=0\npartition=5\noffset=1048576\nsize=2097152\nguid={AAAA}\nletter=E\nlabel=ARCH\nsector=512\n"));
+        let p = parse_found_partition(&kv).unwrap();
+        assert_eq!((p.partition_number, p.offset_bytes, p.size_bytes), (5, 1_048_576, 2_097_152));
+        assert_eq!(p.mount_path, PathBuf::from("E:\\"));
+        assert_eq!(p.label, "ARCH");
+        assert_eq!(p.mode, ExecutionMode::Real);
+        // No letter, no volume: still found, with empty label and path.
+        let kv = Kv(ps::parse_kv("found=1\ndisk=0\npartition=5\noffset=1\nsize=2\nguid={A}\nletter=\nlabel=\nsector=4096\n"));
+        let p = parse_found_partition(&kv).unwrap();
+        assert_eq!((p.label.as_str(), p.sector_size), ("", 4096));
+        assert!(p.mount_path.as_os_str().is_empty());
+        assert!(parse_found_partition(&Kv(ps::parse_kv("noise\n"))).is_none());
     }
 
     #[test]

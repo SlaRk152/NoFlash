@@ -122,6 +122,15 @@ pub(crate) enum CleanupState {
     Finished(Result<(), AppError>),
 }
 
+/// Looking for what earlier runs left behind (Clean up with no record from this session).
+pub(crate) enum Discovery {
+    Idle,
+    Working,
+    /// Nothing of NoFlash's was found.
+    Nothing,
+    Failed(AppError),
+}
+
 /// What an install left behind, kept so it can be undone: every partition with its boot entry.
 #[derive(Clone)]
 pub(crate) struct Leftovers {
@@ -169,6 +178,7 @@ pub(crate) struct App {
     // Cleanup
     leftovers: Option<Leftovers>,
     cleanup: CleanupState,
+    discovery: Discovery,
     cleanup_confirmed: bool,
     cleanup_return: Screen,
     /// Shown on the Done screen when changing the next boot target failed.
@@ -219,6 +229,8 @@ pub(crate) enum Message {
     RunCleanup,
     /// Indexes of the slots removed, and the error that stopped the removal, if any.
     CleanupDone(Result<(Vec<usize>, Option<AppError>), AppError>),
+    /// What a read-only search found: boot entries and partitions NoFlash made earlier.
+    Discovered(Result<Vec<InstalledSlot>, AppError>),
     StartOver,
     ToggleCatalog,
     ToggleGroup(usize),
@@ -264,6 +276,7 @@ impl App {
             done: None,
             leftovers: None,
             cleanup: CleanupState::Idle,
+            discovery: Discovery::Idle,
             cleanup_confirmed: false,
             cleanup_return: Screen::Source,
             boot_next_error: None,
@@ -411,7 +424,7 @@ impl App {
                 }
             }
             Message::SetBootNext(i) => {
-                if let Some(entry) = self.leftovers.as_ref().and_then(|l| l.slots.get(i)).map(|s| s.boot_entry.clone()) {
+                if let Some(entry) = self.leftovers.as_ref().and_then(|l| l.slots.get(i)).and_then(|s| s.boot_entry.clone()) {
                     self.boot_next_error = None;
                     let s = self.services.clone();
                     return Task::perform(
@@ -491,8 +504,30 @@ impl App {
                 self.cleanup = CleanupState::Idle;
                 self.cleanup_confirmed = false;
                 self.screen = Screen::Cleanup;
+                if self.leftovers.is_none() {
+                    // No record from this session (for example after a restart): look at the system.
+                    self.discovery = Discovery::Working;
+                    let s = self.services.clone();
+                    return Task::batch([
+                        self.check_boot_menu(),
+                        Task::perform(
+                            blocking(move || noflash_core::pipeline::discover_installed(&*s.boot, &*s.disk)),
+                            Message::Discovered,
+                        ),
+                    ]);
+                }
                 return self.check_boot_menu();
             }
+            Message::Discovered(result) => match result {
+                Ok(slots) if slots.is_empty() => self.discovery = Discovery::Nothing,
+                Ok(slots) => {
+                    self.discovery = Discovery::Idle;
+                    if self.leftovers.is_none() {
+                        self.leftovers = Some(Leftovers { slots, boot_next: 0 });
+                    }
+                }
+                Err(e) => self.discovery = Discovery::Failed(e),
+            },
             Message::ToggleCleanupConfirm(v) => self.cleanup_confirmed = v,
             Message::RunCleanup => {
                 if let (true, Some(l)) = (self.cleanup_confirmed, self.leftovers.clone()) {

@@ -20,6 +20,23 @@ pub struct BootEntry {
     pub loader_path: String,
 }
 
+/// The partition a boot entry points at, read back from its `HD()` device path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryTarget {
+    /// GPT partition GUID in canonical lower-case text, without braces.
+    pub partition_guid: String,
+    pub partition_number: u32,
+    pub start_lba: u64,
+    pub size_lba: u64,
+}
+
+/// A NoFlash boot entry found in the firmware, and where it points (when that is readable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundEntry {
+    pub entry: BootEntry,
+    pub target: Option<EntryTarget>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecureBootState {
     On,
@@ -48,6 +65,12 @@ pub trait BootManager: Send + Sync {
 
     /// Removes the entry and clears `BootNext` if it still points at it.
     fn remove_entry(&self, entry: &BootEntry, mode: ExecutionMode) -> Result<()>;
+
+    /// Every boot entry whose description starts with [`ENTRY_PREFIX`], with the partition
+    /// it points at. Read-only; used to find what an earlier run left behind.
+    fn list_noflash_entries(&self) -> Result<Vec<FoundEntry>> {
+        Ok(Vec::new())
+    }
 }
 
 /// The firmware boot menu at one moment: every `Boot####` variable and `BootOrder`.

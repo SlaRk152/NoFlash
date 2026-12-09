@@ -167,6 +167,19 @@ impl LinuxDiskManager {
     }
 }
 
+/// File system label and type of a device, from the udev database (no rights needed).
+fn lsblk_field(node: &str, column: &str) -> String {
+    run("lsblk", &["-n", "-o", column, node]).map(|o| o.lines().next().unwrap_or("").trim().to_owned()).unwrap_or_default()
+}
+
+fn fs_label(node: &str) -> String {
+    lsblk_field(node, "LABEL")
+}
+
+fn fs_type(node: &str) -> String {
+    lsblk_field(node, "FSTYPE")
+}
+
 // ---------------------------------------------------------------- the trait
 
 impl DiskManager for LinuxDiskManager {
@@ -225,6 +238,40 @@ impl DiskManager for LinuxDiskManager {
         real::prepare(&p, &source, &this.label, size, progress, cancel)
     }
 
+    fn find_partition(&self, guid: &str) -> Result<Option<PreparedPartition>> {
+        let guid = guid.trim().trim_start_matches('{').trim_end_matches('}');
+        let p = self.probe()?;
+        let Some(part) = p.layout.parts.iter().find(|x| x.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(guid))) else {
+            return Ok(None);
+        };
+        Ok(Some(layout::prepared_from_part(&p.layout, part, &fs_label(&part.node))))
+    }
+
+    /// Partitions named `NoFlash` or `NoFlash+root` that hold a FAT file system and that no
+    /// boot entry in `known` accounts for.
+    fn find_orphans(&self, known: &[PreparedPartition]) -> Result<Vec<PreparedPartition>> {
+        let p = self.probe()?;
+        let mut out = Vec::new();
+        for part in &p.layout.parts {
+            let mine = layout::is_noflash_name(part.name.as_deref());
+            let claimed = known.iter().any(|k| {
+                k.partition_guid.as_deref().zip(part.uuid.as_deref()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            });
+            if mine && !claimed && fs_type(&part.node) == "vfat" {
+                out.push(layout::prepared_from_part(&p.layout, part, &fs_label(&part.node)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Syncs and unmounts the partition; the data stays on the disk.
+    fn finish_partition(&self, partition: &PreparedPartition, mode: ExecutionMode) -> Result<()> {
+        if mode == ExecutionMode::DryRun || partition.mode == ExecutionMode::DryRun {
+            return Ok(());
+        }
+        real::release(&partition.mount_path)
+    }
+
     /// There is no BitLocker on Linux.
     fn suspend_bitlocker_once(&self, _mode: ExecutionMode) -> Result<()> {
         Ok(())
@@ -266,6 +313,17 @@ mod real {
             }
         }
         Err(Error::Disk(format!("{node} is still mounted")))
+    }
+
+    /// Writes pending data and unmounts what is mounted at `dir`, then removes the empty directory.
+    pub fn release(dir: &Path) -> Result<()> {
+        let _ = run("sync", &[]);
+        let point = dir.to_string_lossy().into_owned();
+        if run("findmnt", &["-rn", "-M", &point]).is_ok() {
+            run("umount", &[&point])?;
+        }
+        let _ = std::fs::remove_dir(dir);
+        Ok(())
     }
 
     fn read_table(disk: &str, ss: u64) -> Result<DiskLayout> {

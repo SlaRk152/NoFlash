@@ -1,7 +1,7 @@
 //! The order of the install steps. Generic over the traits, so it is the same
 //! in dry-run tests and in the real application.
 
-use crate::boot::{entry_description, BootEntry, BootManager, BootMenuGuard};
+use crate::boot::{entry_description, BootEntry, BootManager, BootMenuGuard, ENTRY_PREFIX};
 use crate::disk::{DiskManager, InstallPlan, PreparedPartition, MAX_SLOTS};
 use crate::iso::IsoExtractor;
 use crate::progress::{CancelToken, ProgressEvent, ProgressSink, Stage};
@@ -14,12 +14,13 @@ pub struct Services<'a> {
     pub boot_guard: &'a dyn BootMenuGuard,
 }
 
-/// One finished slot: its partition and its boot entry.
+/// One finished slot: its partition and its boot entry. Slots found after a restart can
+/// miss one of them (an entry whose partition is gone, a partition without an entry).
 #[derive(Debug, Clone)]
 pub struct InstalledSlot {
     pub name: String,
-    pub partition: PreparedPartition,
-    pub boot_entry: BootEntry,
+    pub partition: Option<PreparedPartition>,
+    pub boot_entry: Option<BootEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +84,9 @@ pub fn run_install(
             services.disk.suspend_bitlocker_once(plan.mode)?;
             cancel.check()?;
         }
+        for partition in &partitions {
+            services.disk.finish_partition(partition, plan.mode)?;
+        }
         for (slot, partition) in plan.slots.iter().zip(&partitions) {
             entries.push(services.boot.add_entry(partition, &entry_description(&slot.name), plan.mode)?);
         }
@@ -97,7 +101,11 @@ pub fn run_install(
                 .iter()
                 .zip(partitions)
                 .zip(entries)
-                .map(|((s, partition), boot_entry)| InstalledSlot { name: s.name.clone(), partition, boot_entry })
+                .map(|((s, partition), boot_entry)| InstalledSlot {
+                    name: s.name.clone(),
+                    partition: Some(partition),
+                    boot_entry: Some(boot_entry),
+                })
                 .collect();
             Ok(InstallOutcome { slots, boot_next: plan.boot_first })
         }
@@ -135,14 +143,62 @@ pub fn remove_installed(
     mode: ExecutionMode,
 ) -> RemoveReport {
     let mut order: Vec<usize> = (0..slots.len()).collect();
-    order.sort_by_key(|&i| (slots[i].partition.disk_number, slots[i].partition.offset_bytes));
+    // Slots without a partition have nothing on the disk: they go first.
+    order.sort_by_key(|&i| slots[i].partition.as_ref().map(|p| (p.disk_number, p.offset_bytes)));
     let mut removed = Vec::new();
     for i in order {
-        let step = boot.remove_entry(&slots[i].boot_entry, mode).and_then(|()| disk.remove(&slots[i].partition, mode));
+        let slot = &slots[i];
+        let step = (|| -> Result<()> {
+            if let Some(entry) = &slot.boot_entry {
+                boot.remove_entry(entry, mode)?;
+            }
+            if let Some(partition) = &slot.partition {
+                disk.remove(partition, mode)?;
+            }
+            Ok(())
+        })();
         match step {
             Ok(()) => removed.push(i),
             Err(error) => return RemoveReport { removed, error: Some(error) },
         }
     }
     RemoveReport { removed, error: None }
+}
+
+/// The part of a name after "NoFlash: ".
+fn slot_name(description: &str) -> String {
+    let rest = description.strip_prefix(ENTRY_PREFIX).unwrap_or(description);
+    let rest = rest.trim_start_matches(':').trim();
+    if rest.is_empty() { description.to_owned() } else { rest.to_owned() }
+}
+
+/// Finds what earlier runs left behind: every NoFlash boot entry together with the partition
+/// it points at, plus partitions the disk manager recognises as NoFlash's own that no entry
+/// points at. A partition counts only when its GUID, start and size all match what the entry
+/// says; otherwise the entry is returned alone (and a mismatching partition is left untouched).
+/// Read-only.
+pub fn discover_installed(boot: &dyn BootManager, disk: &dyn DiskManager) -> Result<Vec<InstalledSlot>> {
+    let mut slots = Vec::new();
+    for found in boot.list_noflash_entries()? {
+        let partition = match &found.target {
+            Some(t) => disk.find_partition(&t.partition_guid)?.filter(|p| {
+                let sector = u64::from(p.sector_size.max(1));
+                p.offset_bytes % sector == 0
+                    && p.size_bytes % sector == 0
+                    && p.offset_bytes / sector == t.start_lba
+                    && p.size_bytes / sector == t.size_lba
+            }),
+            None => None,
+        };
+        slots.push(InstalledSlot { name: slot_name(&found.entry.description), partition, boot_entry: Some(found.entry) });
+    }
+    let known: Vec<PreparedPartition> = slots.iter().filter_map(|s| s.partition.clone()).collect();
+    for partition in disk.find_orphans(&known)? {
+        slots.push(InstalledSlot {
+            name: format!("{} (no boot entry)", partition.label),
+            partition: Some(partition),
+            boot_entry: None,
+        });
+    }
+    Ok(slots)
 }

@@ -114,4 +114,23 @@ pub trait DiskManager: Send + Sync {
     /// With several partitions, remove the one nearest the end of the disk first
     /// (see [`crate::pipeline::remove_installed`]), so the freed space is always next to the volume.
     fn remove(&self, partition: &PreparedPartition, mode: ExecutionMode) -> Result<()>;
+
+    /// Looks up an existing partition by its GPT GUID (text, with or without braces), as a
+    /// partition that `remove` accepts. Read-only. `None` when there is no such partition.
+    fn find_partition(&self, _guid: &str) -> Result<Option<PreparedPartition>> {
+        Ok(None)
+    }
+
+    /// NoFlash partitions that are not in `known` (by GUID) and that NoFlash can recognise
+    /// as its own without a boot entry. Read-only. Not every platform can tell.
+    fn find_orphans(&self, _known: &[PreparedPartition]) -> Result<Vec<PreparedPartition>> {
+        Ok(Vec::new())
+    }
+
+    /// Called once per partition after its files are copied, before the boot entries are
+    /// written. Lets the platform release the partition (Linux unmounts it). Does nothing
+    /// in `DryRun`.
+    fn finish_partition(&self, _partition: &PreparedPartition, _mode: ExecutionMode) -> Result<()> {
+        Ok(())
+    }
 }

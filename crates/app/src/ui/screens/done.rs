@@ -80,14 +80,15 @@ fn boot_choice(app: &App) -> Element<'_, Message> {
     ]
     .spacing(8);
     for (i, slot) in l.slots.iter().enumerate() {
+        let (Some(partition), Some(entry)) = (&slot.partition, &slot.boot_entry) else { continue };
         choices = choices.push(radio(
             format!(
                 "{}  (partition {} {}, {}, Boot{:04X})",
                 slot.name,
-                slot.partition.partition_number,
-                slot.partition.label,
-                format_bytes(slot.partition.size_bytes),
-                slot.boot_entry.id
+                partition.partition_number,
+                partition.label,
+                format_bytes(partition.size_bytes),
+                entry.id
             ),
             i,
             Some(l.boot_next),
