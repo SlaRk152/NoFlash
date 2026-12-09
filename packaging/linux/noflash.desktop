@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=NoFlash
+GenericName=Linux installer without a USB stick
+Comment=Boot a Linux installer without a USB stick
+Exec=noflash
+Icon=noflash
+Terminal=false
+Categories=System;
+Keywords=linux;installer;iso;usb;boot;
+StartupNotify=true
