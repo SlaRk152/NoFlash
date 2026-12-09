@@ -1,0 +1,4 @@
+# Link the C runtime statically so the exe runs on a clean Windows without the
+# Visual C++ Redistributable (found in a VM test: STATUS_DLL_NOT_FOUND).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
