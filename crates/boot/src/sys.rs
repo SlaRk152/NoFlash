@@ -3,7 +3,10 @@
 #[cfg(windows)]
 pub use windows_impl::*;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub use linux_impl::*;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub use other_impl::*;
 
 #[cfg(windows)]
@@ -222,7 +225,133 @@ mod windows_impl {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{ErrorKind, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+
+    use noflash_core::boot::SecureBootState;
+    use noflash_core::{Error, Result};
+
+    use crate::efivars::{self, EFIVARS_DIR};
+
+    /// `EFI_GLOBAL_VARIABLE`, as used in efivarfs file names.
+    const GLOBAL_GUID: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
+    /// `FS_IMMUTABLE_FL`: the file cannot be modified or deleted.
+    const IMMUTABLE: libc::c_long = 0x0000_0010;
+
+    pub fn is_uefi() -> Result<bool> {
+        Ok(Path::new("/sys/firmware/efi").exists())
+    }
+
+    pub fn is_elevated() -> bool {
+        // SAFETY: geteuid has no arguments and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// Reads `SecureBoot-<global guid>`: one byte after the 4 attribute bytes.
+    pub fn secure_boot() -> SecureBootState {
+        match get_firmware_var("SecureBoot", GLOBAL_GUID) {
+            Ok(Some(data)) => match data.first() {
+                Some(1) => SecureBootState::On,
+                Some(_) => SecureBootState::Off,
+                None => SecureBootState::Unknown,
+            },
+            _ => SecureBootState::Unknown,
+        }
+    }
+
+    fn describe(action: &str, err: &std::io::Error) -> Error {
+        match err.kind() {
+            ErrorKind::PermissionDenied => Error::NotElevated,
+            _ if err.raw_os_error() == Some(libc::EROFS) => Error::Boot(format!(
+                "{action}: efivarfs is mounted read-only. Remount it with: mount -o remount,rw -t efivarfs efivarfs {EFIVARS_DIR}"
+            )),
+            _ => Error::Boot(format!("{action}: {err}")),
+        }
+    }
+
+    fn check_efivarfs(action: &str) -> Result<()> {
+        if Path::new(EFIVARS_DIR).is_dir() {
+            Ok(())
+        } else {
+            Err(Error::Boot(format!(
+                "{action}: {EFIVARS_DIR} does not exist. The computer must start in UEFI mode, and efivarfs must be mounted (mount -t efivarfs efivarfs {EFIVARS_DIR})"
+            )))
+        }
+    }
+
+    pub fn get_firmware_var(name: &str, guid: &str) -> Result<Option<Vec<u8>>> {
+        let path = efivars::var_path(name, guid);
+        match fs::read(&path) {
+            Ok(raw) => Ok(efivars::decode(&raw).map(|(_, data)| data.to_vec()).filter(|d| !d.is_empty())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(describe("reading UEFI variable failed", &e)),
+        }
+    }
+
+    /// Removes the immutable flag that efivarfs puts on some variables, so they can be
+    /// rewritten or deleted. Does nothing when the flag is not set.
+    fn clear_immutable(path: &Path) -> Result<()> {
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(describe("opening UEFI variable failed", &e)),
+        };
+        let fd = file.as_raw_fd();
+        let mut flags: libc::c_long = 0;
+        // SAFETY: `fd` is an open file and `flags` is a valid, writable c_long that outlives the call.
+        let got = unsafe { libc::ioctl(fd, libc::FS_IOC_GETFLAGS as _, &mut flags as *mut libc::c_long) };
+        if got != 0 {
+            // Not a file system that knows these flags: nothing to clear.
+            return Ok(());
+        }
+        if flags & IMMUTABLE == 0 {
+            return Ok(());
+        }
+        flags &= !IMMUTABLE;
+        // SAFETY: same as above; the kernel only reads `flags`.
+        let set = unsafe { libc::ioctl(fd, libc::FS_IOC_SETFLAGS as _, &flags as *const libc::c_long) };
+        if set != 0 {
+            return Err(describe("clearing the immutable flag of a UEFI variable failed", &std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    /// Writes a UEFI variable; an empty value deletes it.
+    pub fn set_firmware_var(name: &str, guid: &str, value: &[u8], attributes: u32) -> Result<()> {
+        check_efivarfs("writing UEFI variable failed")?;
+        let path = efivars::var_path(name, guid);
+        if value.is_empty() {
+            if !path.exists() {
+                return Ok(());
+            }
+            clear_immutable(&path)?;
+            return match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(describe("deleting UEFI variable failed", &e)),
+            };
+        }
+        if path.exists() {
+            clear_immutable(&path)?;
+        }
+        // The attributes and the data go to the kernel in one write call.
+        let raw = efivars::encode(attributes, value);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .mode(0o644)
+            .open(&path)
+            .map_err(|e| describe("writing UEFI variable failed", &e))?;
+        file.write_all(&raw).map_err(|e| describe("writing UEFI variable failed", &e))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod other_impl {
     use noflash_core::boot::SecureBootState;
     use noflash_core::{Error, Result};
@@ -240,11 +369,10 @@ mod other_impl {
     }
 
     pub fn get_firmware_var(_name: &str, _guid: &str) -> Result<Option<Vec<u8>>> {
-        Err(Error::Unsupported("UEFI variables are only supported on Windows for now".into()))
+        Err(Error::Unsupported("UEFI variables are only supported on Windows and Linux".into()))
     }
 
     pub fn set_firmware_var(_name: &str, _guid: &str, _value: &[u8], _attributes: u32) -> Result<()> {
-        Err(Error::Unsupported("UEFI variables are only supported on Windows for now".into()))
+        Err(Error::Unsupported("UEFI variables are only supported on Windows and Linux".into()))
     }
 }
-

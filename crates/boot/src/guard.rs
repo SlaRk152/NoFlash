@@ -13,13 +13,21 @@ use crate::load_option::{self, boot_var_name};
 /// How many `Boot####` numbers are read when taking a snapshot (plus all in `BootOrder`).
 const PROBE: u16 = 0x0100;
 
-/// `%ProgramData%\NoFlash\boot-menu-backup.txt`.
+/// `%ProgramData%\NoFlash\boot-menu-backup.txt` on Windows,
+/// `/var/lib/noflash/boot-menu-backup.txt` on Linux.
 pub fn default_backup_file() -> PathBuf {
-    std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("NoFlash")
-        .join("boot-menu-backup.txt")
+    #[cfg(unix)]
+    {
+        PathBuf::from("/var/lib/noflash/boot-menu-backup.txt")
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("NoFlash")
+            .join("boot-menu-backup.txt")
+    }
 }
 
 fn parse_order(bytes: &[u8]) -> Vec<u16> {
