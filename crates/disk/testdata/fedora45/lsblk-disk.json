@@ -1,0 +1,49 @@
+{
+   "blockdevices": [
+      {
+         "path": "/dev/sda",
+         "type": "disk",
+         "size": 64424509440,
+         "log-sec": 512,
+         "pttype": "gpt",
+         "partn": null,
+         "start": null,
+         "parttype": null,
+         "partuuid": null,
+         "partlabel": null
+      },{
+         "path": "/dev/sda1",
+         "type": "part",
+         "size": 2097152,
+         "log-sec": 512,
+         "pttype": "gpt",
+         "partn": 1,
+         "start": 2048,
+         "parttype": "21686148-6449-6e6f-744e-656564454649",
+         "partuuid": "25027414-aaff-410b-8a91-056ca9188413",
+         "partlabel": "p.legacy"
+      },{
+         "path": "/dev/sda2",
+         "type": "part",
+         "size": 104857600,
+         "log-sec": 512,
+         "pttype": "gpt",
+         "partn": 2,
+         "start": 6144,
+         "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+         "partuuid": "ba7912bf-08ce-475c-8e42-a414c0da5e31",
+         "partlabel": "p.UEFI"
+      },{
+         "path": "/dev/sda3",
+         "type": "part",
+         "size": 51431604224,
+         "log-sec": 512,
+         "pttype": "gpt",
+         "partn": 3,
+         "start": 210944,
+         "parttype": "4f68bce3-e8cd-4db1-96e7-fbcaf984b709",
+         "partuuid": "11b6e45b-a512-416e-bb2a-425b405beead",
+         "partlabel": "p.lxroot"
+      }
+   ]
+}

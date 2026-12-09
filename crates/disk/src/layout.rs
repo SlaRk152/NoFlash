@@ -314,7 +314,11 @@ pub fn parse_lsblk_disk(text: &str) -> Result<DiskLayout> {
     let ss = as_u64(disk.get("log-sec")).filter(|s| *s > 0).unwrap_or(512);
     let size = as_u64(disk.get("size")).unwrap_or(0);
     let mut parts = Vec::new();
-    for p in disk.get("children").and_then(Value::as_array).into_iter().flatten() {
+    // Partitions are the disk's children in tree output, but lsblk prints a flat list
+    // (siblings after the disk) when the NAME column is not asked for, as here.
+    let children = disk.get("children").and_then(Value::as_array).map(|c| c.as_slice());
+    let siblings = v.get("blockdevices").and_then(Value::as_array).map(|b| b.get(1..).unwrap_or_default());
+    for p in children.or(siblings).into_iter().flatten() {
         if node_type(p) != "part" {
             continue;
         }
@@ -1165,5 +1169,53 @@ mod tests {
     fn mount_points_are_safe() {
         assert_eq!(mount_point("ARCH_2026"), PathBuf::from("/run/noflash/ARCH_2026"));
         assert_eq!(mount_point("../x y"), PathBuf::from("/run/noflash/___x_y"));
+    }
+
+    /// Real output captured as root on a Fedora 45 Cloud VM (60 GiB disk, btrfs root on sda3).
+    mod fedora45 {
+        use super::*;
+
+        const FINDMNT: &str = include_str!("../testdata/fedora45/findmnt.json");
+        const CHAIN: &str = include_str!("../testdata/fedora45/lsblk-chain.json");
+        const SFDISK: &str = include_str!("../testdata/fedora45/sfdisk.json");
+        const DISK: &str = include_str!("../testdata/fedora45/lsblk-disk.json");
+        const BTRFS: &str = include_str!("../testdata/fedora45/btrfs-usage.txt");
+
+        #[test]
+        fn root_mount_and_chain() {
+            let m = parse_findmnt(FINDMNT).unwrap();
+            assert_eq!((m.source.as_str(), m.fstype.as_str()), ("/dev/sda3", "btrfs"));
+            assert_eq!(m.fs.size, 51_431_604_224);
+            let d = parse_lsblk_chain(CHAIN).unwrap();
+            assert_eq!(d.kind, RootKind::Plain);
+            assert_eq!(d.disk, "/dev/sda");
+            assert_eq!(d.sector_size, 512);
+            assert_eq!(d.partition.as_ref().map(|p| p.number), Some(3));
+        }
+
+        #[test]
+        fn tables_agree() {
+            let a = parse_sfdisk(SFDISK, 512).unwrap();
+            let b = parse_lsblk_disk(DISK).unwrap();
+            assert_eq!(a.parts.len(), 3);
+            assert_eq!(a.parts.len(), b.parts.len());
+            for (x, y) in a.parts.iter().zip(&b.parts) {
+                assert_eq!((x.number, x.start, x.size), (y.number, y.start, y.size));
+                assert!(x.uuid.as_deref().unwrap().eq_ignore_ascii_case(y.uuid.as_deref().unwrap()));
+            }
+            let root = a.parts.iter().find(|p| p.number == 3).unwrap();
+            assert_eq!(root.start, 210_944 * 512);
+            // About 12 GiB was left unallocated at the end of the disk.
+            let free = largest_region(&a);
+            assert!(free > 11 * GIB && free < 13 * GIB, "{free}");
+        }
+
+        #[test]
+        fn btrfs_usage() {
+            let u = parse_btrfs_usage(BTRFS).unwrap();
+            assert_eq!(u.device_size, 51_431_604_224);
+            assert_eq!(u.allocated, 5_393_874_944);
+            assert_eq!(u.used, 3_262_668_800);
+        }
     }
 }

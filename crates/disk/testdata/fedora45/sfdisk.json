@@ -1,0 +1,35 @@
+{
+   "partitiontable": {
+      "label": "gpt",
+      "id": "7881BDB4-4EFE-49C2-BA92-161099B9E39C",
+      "device": "/dev/sda",
+      "unit": "sectors",
+      "firstlba": 34,
+      "lastlba": 125829086,
+      "sectorsize": 512,
+      "partitions": [
+         {
+            "node": "/dev/sda1",
+            "start": 2048,
+            "size": 4096,
+            "type": "21686148-6449-6E6F-744E-656564454649",
+            "uuid": "25027414-AAFF-410B-8A91-056CA9188413",
+            "name": "p.legacy"
+         },{
+            "node": "/dev/sda2",
+            "start": 6144,
+            "size": 204800,
+            "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+            "uuid": "BA7912BF-08CE-475C-8E42-A414C0DA5E31",
+            "name": "p.UEFI"
+         },{
+            "node": "/dev/sda3",
+            "start": 210944,
+            "size": 100452352,
+            "type": "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709",
+            "uuid": "11B6E45B-A512-416E-BB2A-425B405BEEAD",
+            "name": "p.lxroot"
+         }
+      ]
+   }
+}

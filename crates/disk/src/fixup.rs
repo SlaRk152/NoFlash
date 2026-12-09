@@ -45,7 +45,8 @@ pub fn retarget_labels(root: &Path, iso_label: &str, new_label: &str) -> Result<
     if iso_label.is_empty() || iso_label == new_label {
         return Ok(changed);
     }
-    let escaped = iso_label.replace(' ', "\x20");
+    // GRUB configs spell a space in a label as the four characters `\x20`.
+    let escaped = iso_label.replace(' ', "\\x20");
     let pairs: Vec<(&[u8], &[u8])> = if escaped != iso_label {
         vec![(escaped.as_bytes(), new_label.as_bytes()), (iso_label.as_bytes(), new_label.as_bytes())]
     } else {
@@ -94,7 +95,7 @@ mod tests {
         fs::create_dir_all(dir.join("loader/entries")).unwrap();
         fs::create_dir_all(dir.join("boot/grub")).unwrap();
         fs::write(dir.join("loader/entries/01-omarchy.conf"), "options archisolabel=OMARCHY_202612 quiet\n").unwrap();
-        fs::write(dir.join("boot/grub/grub.cfg"), "search --label 'Fedora WS 45'\nroot=live:CDLABEL=Fedora\x20WS\x2045\n").unwrap();
+        fs::write(dir.join("boot/grub/grub.cfg"), "search --label 'Fedora WS 45'\nroot=live:CDLABEL=Fedora\\x20WS\\x2045\n").unwrap();
         fs::write(dir.join("data.bin"), "OMARCHY_202612").unwrap();
 
         let a = retarget_labels(&dir, "OMARCHY_202612", "NOFLASH").unwrap();

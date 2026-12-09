@@ -1,0 +1,28 @@
+{
+   "blockdevices": [
+      {
+         "name": "sda3",
+         "path": "/dev/sda3",
+         "type": "part",
+         "fstype": "btrfs",
+         "label": "fedora",
+         "uuid": "6d2b81fc-cff4-4bee-aac2-b8a9f822d7b2",
+         "size": 51431604224,
+         "log-sec": 512,
+         "partn": 3,
+         "children": [
+            {
+               "name": "sda",
+               "path": "/dev/sda",
+               "type": "disk",
+               "fstype": null,
+               "label": null,
+               "uuid": null,
+               "size": 64424509440,
+               "log-sec": 512,
+               "partn": null
+            }
+         ]
+      }
+   ]
+}

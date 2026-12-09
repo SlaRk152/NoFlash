@@ -1,0 +1,12 @@
+{
+   "filesystems": [
+      {
+         "source": "/dev/sda3",
+         "fstype": "btrfs",
+         "target": "/",
+         "size": 51431604224,
+         "avail": 47804063744,
+         "used": 3272089600
+      }
+   ]
+}
