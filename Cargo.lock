@@ -2545,6 +2545,7 @@ dependencies = [
  "noflash-boot",
  "noflash-core",
  "noflash-disk",
+ "noflash-downloader",
 ]
 
 [[package]]

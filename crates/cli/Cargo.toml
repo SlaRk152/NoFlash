@@ -10,3 +10,4 @@ publish.workspace = true
 noflash-core.workspace = true
 noflash-disk.workspace = true
 noflash-boot.workspace = true
+noflash-downloader.workspace = true
