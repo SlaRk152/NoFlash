@@ -73,7 +73,10 @@ $bl = try { (New-Object -ComObject Shell.Application).NameSpace("$($d):").Self.E
 pub(crate) fn parse_system_volume(kv: &Kv) -> Result<SystemVolume> {
     let size: u64 = kv.num("size")?;
     let min: Option<u64> = kv.num("minsize").ok();
-    let bitlocker = !matches!(kv.str("bitlocker"), None | Some("0") | Some("2"));
+    // Shell values: 1 on, 3 encrypting, 5 suspended, 6 on and locked. 2 is off; 8 is
+    // "waiting for activation" (Windows device encryption with a clear key and no TPM
+    // protector, seen on a fresh Windows 11 in a VM): nothing asks for a recovery key then.
+    let bitlocker = matches!(kv.str("bitlocker"), Some("1" | "3" | "5" | "6"));
     let style = match kv.str("style") {
         Some("GPT") => PartitionStyle::Gpt,
         Some("MBR") => PartitionStyle::Mbr,
@@ -424,6 +427,8 @@ mod tests {
         assert_eq!(s.style, PartitionStyle::Gpt);
         assert!(parse_system_volume(&kv("GPT", "1")).unwrap().info.bitlocker_on);
         assert!(!parse_system_volume(&kv("GPT", "")).unwrap().info.bitlocker_on);
+        assert!(!parse_system_volume(&kv("GPT", "8")).unwrap().info.bitlocker_on);
+        assert!(parse_system_volume(&kv("GPT", "5")).unwrap().info.bitlocker_on);
     }
 
     fn labelled(path: &str, label: Option<&str>) -> IsoImage {
