@@ -107,8 +107,43 @@ fn dry_run(iso: &IsoImage, new_label: &str, progress: &dyn ProgressSink, cancel:
     Ok(())
 }
 
-/// Copies one directory tree with progress. Refuses to follow links.
+/// Copies one directory tree with progress. Directory links are never followed. A link
+/// to a file inside the same tree (which only appears if an image is mounted with Rock
+/// Ridge or UDF links) is copied as the file it points to; anything else is skipped.
 pub(crate) fn copy_tree(
+    from: &Path,
+    to: &Path,
+    total: u64,
+    done: &mut u64,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<()> {
+    let root = fs::canonicalize(from)?;
+    copy_dir(&root, from, to, total, done, progress, cancel)
+}
+
+fn copy_file(src: &Path, dst: &Path, total: u64, done: &mut u64, progress: &dyn ProgressSink, cancel: &CancelToken) -> Result<()> {
+    let mut input = fs::File::open(src)?;
+    let mut output = fs::File::create(dst)?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        cancel.check()?;
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n])?;
+        *done += n as u64;
+        progress.report(
+            ProgressEvent::new(Stage::Extracting).with_progress(*done, Some(total)).with_message(dst.display().to_string()),
+        );
+    }
+    output.sync_all()?;
+    Ok(())
+}
+
+fn copy_dir(
+    root: &Path,
     from: &Path,
     to: &Path,
     total: u64,
@@ -125,26 +160,15 @@ pub(crate) fn copy_tree(
         let name = src.file_name().ok_or_else(|| Error::InvalidIso("file without a name".into()))?;
         let dst = to.join(name);
         if meta.is_dir() {
-            copy_tree(&src, &dst, total, done, progress, cancel)?;
+            copy_dir(root, &src, &dst, total, done, progress, cancel)?;
         } else if meta.is_file() {
-            let mut input = fs::File::open(&src)?;
-            let mut output = fs::File::create(&dst)?;
-            let mut buf = vec![0u8; 4 * 1024 * 1024];
-            loop {
-                cancel.check()?;
-                let n = input.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                output.write_all(&buf[..n])?;
-                *done += n as u64;
-                progress.report(
-                    ProgressEvent::new(Stage::Extracting)
-                        .with_progress(*done, Some(total))
-                        .with_message(dst.display().to_string()),
-                );
+            copy_file(&src, &dst, total, done, progress, cancel)?;
+        } else if meta.file_type().is_symlink() {
+            // Follow only links to regular files that stay inside the image.
+            let inside = fs::canonicalize(&src).ok().filter(|t| t.starts_with(root));
+            if let Some(target) = inside.filter(|t| t.is_file()) {
+                copy_file(&target, &dst, total, done, progress, cancel)?;
             }
-            output.sync_all()?;
         }
     }
     Ok(())
@@ -194,12 +218,79 @@ mod real {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod real {
+    use std::process::Command;
+
+    use super::*;
+
+    fn mount_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PathBuf::from("/run/noflash").join(format!("iso-{}-{n}", std::process::id()))
+    }
+
+    fn mount(args: &[&str]) -> std::result::Result<(), String> {
+        let out = Command::new("mount").args(args).env("LC_ALL", "C").output().map_err(|e| format!("cannot run mount: {e}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(err.lines().find(|l| !l.trim().is_empty()).unwrap_or("mount failed").trim().to_owned())
+    }
+
+    /// Loop-mounts the image read-only as plain ISO 9660 (`norock`: no Rock Ridge, so the
+    /// tree is the same one Windows sees), copies everything and always unmounts again.
+    /// An image that has only UDF is mounted as UDF instead.
+    pub fn extract(iso: &IsoImage, target: &Path, label: &str, progress: &dyn ProgressSink, cancel: &CancelToken) -> Result<()> {
+        if !crate::linux::is_elevated() {
+            return Err(Error::NotElevated);
+        }
+        let dir = mount_dir();
+        fs::create_dir_all(&dir)?;
+        let image = iso.path.to_string_lossy().into_owned();
+        let point = dir.to_string_lossy().into_owned();
+        let mounted = mount(&["-t", "iso9660", "-o", "loop,ro,norock", &image, &point])
+            .or_else(|first| mount(&["-o", "loop,ro", &image, &point]).map_err(|_| first));
+        if let Err(why) = mounted {
+            let _ = fs::remove_dir(&dir);
+            return Err(Error::InvalidIso(format!("the image could not be mounted ({why}). Is the loop device module available?")));
+        }
+        let mut done = 0;
+        let result = copy_tree(&dir, target, iso.size_bytes, &mut done, progress, cancel)
+            .and_then(|()| retarget(iso, target, label, progress))
+            .map(|()| {
+                // Push the data out before the boot entry is created.
+                let _ = Command::new("sync").status();
+            });
+        let unmounted = unmount(&dir);
+        let _ = fs::remove_dir(&dir);
+        result.and(unmounted)
+    }
+
+    fn unmount(dir: &Path) -> Result<()> {
+        let point = dir.to_string_lossy().into_owned();
+        let mut last = String::new();
+        for _ in 0..5 {
+            match Command::new("umount").arg(&point).output() {
+                Ok(o) if o.status.success() => return Ok(()),
+                Ok(o) => last = String::from_utf8_lossy(&o.stderr).trim().to_owned(),
+                Err(e) => last = e.to_string(),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        // Detach lazily as a last resort, so the image does not stay mounted forever.
+        let _ = Command::new("umount").args(["-l", &point]).status();
+        Err(Error::Disk(format!("could not unmount the image: {last}")))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod real {
     use super::*;
 
     pub fn extract(_: &IsoImage, _: &Path, _: &str, _: &dyn ProgressSink, _: &CancelToken) -> Result<()> {
-        Err(Error::Unsupported("extracting is only implemented on Windows for now".into()))
+        Err(Error::Unsupported("extracting is only implemented on Windows and Linux".into()))
     }
 }
 
@@ -269,6 +360,30 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(dir.join("dst/EFI/BOOT/BOOTX64.EFI")).unwrap(), b"abc");
         assert_eq!(done, 3);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_follows_only_file_links_inside_the_tree() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("noflash-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("real.txt"), b"abc").unwrap();
+        fs::write(dir.join("outside.txt"), b"secret").unwrap();
+        symlink("real.txt", src.join("link.txt")).unwrap();
+        symlink("sub", src.join("dirlink")).unwrap();
+        symlink("missing", src.join("dangling")).unwrap();
+        symlink(dir.join("outside.txt"), src.join("escape.txt")).unwrap();
+        let mut done = 0;
+        copy_tree(&src, &dir.join("dst"), 3, &mut done, &noflash_core::progress::NoProgress, &CancelToken::new()).unwrap();
+        assert_eq!(fs::read(dir.join("dst/link.txt")).unwrap(), b"abc");
+        assert_eq!(fs::read(dir.join("dst/real.txt")).unwrap(), b"abc");
+        assert!(!dir.join("dst/dirlink").exists());
+        assert!(!dir.join("dst/dangling").exists());
+        assert!(!dir.join("dst/escape.txt").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

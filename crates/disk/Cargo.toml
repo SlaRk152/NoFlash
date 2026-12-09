@@ -8,3 +8,4 @@ publish.workspace = true
 
 [dependencies]
 noflash-core.workspace = true
+serde_json = "1"

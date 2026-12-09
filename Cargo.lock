@@ -2561,6 +2561,7 @@ name = "noflash-disk"
 version = "0.1.0"
 dependencies = [
  "noflash-core",
+ "serde_json",
 ]
 
 [[package]]
