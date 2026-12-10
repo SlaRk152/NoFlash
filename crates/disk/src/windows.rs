@@ -377,6 +377,20 @@ impl DiskManager for WindowsDiskManager {
         self.prepare_part(plan, slot, Part::Data, progress, cancel)
     }
 
+    /// Flushes and dismounts the copied volume and takes its drive letter away, so the file
+    /// system is clean on disk before the restart. Without this a hard reset can leave NTFS
+    /// "unsafe" and casper's ntfs-3g then fails to loop-mount the squashfs (seen in a VM).
+    fn finish_partition(&self, partition: &PreparedPartition, mode: ExecutionMode) -> Result<()> {
+        if mode == ExecutionMode::DryRun || partition.mode == ExecutionMode::DryRun {
+            return Ok(());
+        }
+        if !is_elevated() {
+            return Err(Error::NotElevated);
+        }
+        real::release(partition);
+        Ok(())
+    }
+
     fn suspend_bitlocker_once(&self, mode: ExecutionMode) -> Result<()> {
         if mode == ExecutionMode::DryRun {
             return Ok(());
@@ -526,6 +540,19 @@ mod real {
             let _ = grow_back(disk, part);
         }
         created
+    }
+
+    /// Best effort: a failure here only means the volume stays mounted until the restart.
+    pub fn release(p: &PreparedPartition) {
+        let (disk, num) = (p.disk_number, p.partition_number);
+        let _ = ps::run(&format!(
+            "$p = Get-Partition -DiskNumber {disk} -PartitionNumber {num}\n\
+             $v = $p | Get-Volume\n\
+             if ($v.DriveLetter) {{ Write-VolumeCache -DriveLetter $v.DriveLetter -ErrorAction SilentlyContinue }}\n\
+             $path = $v.Path\n\
+             foreach ($a in @($p.AccessPaths)) {{ if ($a -match '^[A-Z]:\\\\$') {{ Remove-PartitionAccessPath -DiskNumber {disk} -PartitionNumber {num} -AccessPath $a -ErrorAction SilentlyContinue }} }}\n\
+             if ($path) {{ fsutil volume dismount $path.TrimEnd('\\') | Out-Null }}"
+        ));
     }
 
     /// Suspends protection on the system drive for one restart and checks that it is off.
