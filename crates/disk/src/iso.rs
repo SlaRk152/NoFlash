@@ -86,6 +86,7 @@ pub(crate) fn describe(path: &Path, size_bytes: u64, vol: &Volume) -> IsoImage {
         uefi_bootable: has(UEFI_LOADER) || udf_only,
         largest_file_bytes: largest,
         boot_method,
+        casper: has_prefix("casper"),
     }
 }
 
@@ -284,6 +285,29 @@ pub(crate) fn copy_tree_routed(
 /// a NixOS image, add the image itself and the boot parameters that use it; for a split
 /// image, put the big files on the data partition and point the live system at it.
 fn install_files(
+    iso: &IsoImage,
+    src: &Path,
+    target: &Path,
+    label: &str,
+    data: Option<DataTarget<'_>>,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<()> {
+    unpack_files(iso, src, target, label, data, progress, cancel)?;
+    if !iso.boot_method.is_nixos() {
+        // Ubuntu-style live systems create a "writable" partition in free disk space unless told not to.
+        let changed = crate::fixup::add_nopersistent(target)?;
+        if !changed.is_empty() {
+            progress.report(ProgressEvent::new(Stage::Extracting).with_message(format!(
+                "Added nopersistent to the casper boot entries in {} file(s), so the live system does not partition the disk",
+                changed.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn unpack_files(
     iso: &IsoImage,
     src: &Path,
     target: &Path,
@@ -629,6 +653,7 @@ mod tests {
             uefi_bootable: true,
             largest_file_bytes: 11,
             boot_method: BootMethod::NixosIsoFile { unpacked_bytes: 50 },
+            casper: false,
         };
         let target = dir.join("target");
         install_files(&iso, &src, &target, "NIXOS", None, &noflash_core::progress::NoProgress, &CancelToken::new()).unwrap();
@@ -779,6 +804,7 @@ mod tests {
             uefi_bootable: true,
             largest_file_bytes: 6,
             boot_method: BootMethod::SplitLive { flavor: LiveFlavor::Casper, data_bytes: 20 },
+            casper: false,
         };
         let (fat, data) = (dir.join("fat"), dir.join("data"));
         fs::create_dir_all(&data).unwrap();
@@ -799,8 +825,11 @@ mod tests {
             assert_eq!(fs::read_to_string(root.join(".disk/casper-uuid-generic")).unwrap(), "uuid");
             assert_eq!(fs::read_to_string(root.join(".disk/info")).unwrap(), "Kubuntu");
         }
-        // Casper scans devices: nothing in the boot config changes for it.
-        assert_eq!(fs::read_to_string(fat.join("boot/grub/grub.cfg")).unwrap(), "linux /casper/vmlinuz --- quiet splash\n");
+        // Casper scans devices, so the label stays; it must not create a "writable" partition, though.
+        assert_eq!(
+            fs::read_to_string(fat.join("boot/grub/grub.cfg")).unwrap(),
+            "linux /casper/vmlinuz nopersistent --- quiet splash\n"
+        );
         // A split image without a data partition is an error, not a silent FAT32 copy.
         assert!(install_files(&iso, &src, &dir.join("fat2"), "NOFLASH", None, &NoProgress, &CancelToken::new()).is_err());
         fs::remove_dir_all(&dir).unwrap();

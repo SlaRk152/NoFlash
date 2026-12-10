@@ -133,9 +133,13 @@ pub fn run_install(
             // Last created first: a slot's data partition lies below its FAT32 partition.
             for (i, partition) in partitions.iter().enumerate().rev() {
                 if let Some(Some(data)) = data_partitions.get(i) {
-                    let _ = services.disk.remove(data, plan.mode);
+                    if let Err(e) = services.disk.remove(data, plan.mode) {
+                        eprintln!("noflash: rollback could not remove the data partition {}: {e}", data.label);
+                    }
                 }
-                let _ = services.disk.remove(partition, plan.mode);
+                if let Err(e) = services.disk.remove(partition, plan.mode) {
+                    eprintln!("noflash: rollback could not remove the partition {}: {e}", partition.label);
+                }
             }
             Err(err)
         }

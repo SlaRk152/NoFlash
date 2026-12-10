@@ -81,6 +81,77 @@ pub fn point_live_root_at(root: &Path, iso_label: Option<&str>, data_label: &str
     Ok(changed)
 }
 
+/// Whether a boot config line starts a casper (Ubuntu-style) live system.
+fn is_casper_kernel_line(line: &str) -> bool {
+    let first = line.split_whitespace().next().unwrap_or("");
+    matches!(first, "linux" | "linuxefi" | "linux16" | "append" | "options" | "kernel")
+        && (line.contains("/casper/") || line.contains("boot=casper"))
+}
+
+/// Appends `nopersistent` to the kernel line when it lacks it: without it, casper creates a
+/// "writable" partition in any unallocated space of the disk it starts from. The word goes
+/// before the `---` that ends the installer's own parameters, else at the end.
+fn with_nopersistent(line: &str) -> Option<String> {
+    let (body, eol) = match line.strip_suffix("\r\n") {
+        Some(b) => (b, "\r\n"),
+        None => match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        },
+    };
+    if !is_casper_kernel_line(body) || body.split_whitespace().any(|w| w == "nopersistent") {
+        return None;
+    }
+    let sep = body.match_indices(" ---").map(|(i, _)| i).find(|&i| body[i + 4..].is_empty() || body[i + 4..].starts_with(' '));
+    let mut out = String::from(body);
+    match sep {
+        Some(i) => out.insert_str(i, " nopersistent"),
+        None => out.push_str(" nopersistent"),
+    }
+    out.push_str(eol);
+    Some(out)
+}
+
+/// Adds `nopersistent` to every casper kernel line of the boot loader configs under `root`,
+/// so the live system never partitions the user's disk by itself. Returns the files changed.
+pub fn add_nopersistent(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut changed = Vec::new();
+    walk_casper(root, 0, &mut changed)?;
+    Ok(changed)
+}
+
+fn walk_casper(dir: &Path, depth: usize, changed: &mut Vec<PathBuf>) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            walk_casper(&path, depth + 1, changed)?;
+        } else if meta.is_file() && meta.len() <= MAX_CONFIG && is_config(&path) {
+            let Ok(text) = String::from_utf8(fs::read(&path)?) else { continue };
+            let mut touched = false;
+            let new: String = text
+                .split_inclusive('\n')
+                .map(|l| match with_nopersistent(l) {
+                    Some(n) => {
+                        touched = true;
+                        n
+                    }
+                    None => l.to_owned(),
+                })
+                .collect();
+            if touched {
+                fs::write(&path, new)?;
+                changed.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The kernel parameters that make the NixOS initrd loop-mount `/nixos.iso` from the
 /// NoFlash partition (labelled `label`), so udev creates the by-label link the image
 /// waits for. Replaces `${isoboot}` in NixOS boot configs.
@@ -201,6 +272,35 @@ mod tests {
         assert!(retarget_labels(&dir, "Fedora WS 45", "Fedora WS 45").unwrap().is_empty());
         // Without an ISO label there is nothing to find.
         assert!(point_live_root_at(&dir, None, "NOFLASH-DATA").unwrap().is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn casper_kernel_lines_get_nopersistent() {
+        let dir = std::env::temp_dir().join(format!("noflash-nopersist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("boot/grub")).unwrap();
+        fs::create_dir_all(dir.join("isolinux")).unwrap();
+        fs::write(
+            dir.join("boot/grub/grub.cfg"),
+            "menuentry \"Try\" {\n\tlinux\t/casper/vmlinuz  quiet splash ---\n\tinitrd\t/casper/initrd\n}\nmenuentry \"Safe\" {\n  linux /casper/vmlinuz boot=casper nomodeset\n}\nmenuentry \"Done\" {\n  linux /casper/vmlinuz nopersistent ---\n}\nlinux /vmlinuz root=/dev/sda1\n",
+        )
+        .unwrap();
+        fs::write(dir.join("isolinux/txt.cfg"), "label live\r\n  append initrd=/casper/initrd.lz boot=casper quiet splash ---\r\n").unwrap();
+        fs::write(dir.join("data.cfg.bin"), "linux /casper/vmlinuz\n").unwrap();
+        let changed = add_nopersistent(&dir).unwrap();
+        assert_eq!(changed.len(), 2, "{changed:?}");
+        assert_eq!(
+            fs::read_to_string(dir.join("boot/grub/grub.cfg")).unwrap(),
+            "menuentry \"Try\" {\n\tlinux\t/casper/vmlinuz  quiet splash nopersistent ---\n\tinitrd\t/casper/initrd\n}\nmenuentry \"Safe\" {\n  linux /casper/vmlinuz boot=casper nomodeset nopersistent\n}\nmenuentry \"Done\" {\n  linux /casper/vmlinuz nopersistent ---\n}\nlinux /vmlinuz root=/dev/sda1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("isolinux/txt.cfg")).unwrap(),
+            "label live\r\n  append initrd=/casper/initrd.lz boot=casper quiet splash nopersistent ---\r\n"
+        );
+        assert_eq!(fs::read_to_string(dir.join("data.cfg.bin")).unwrap(), "linux /casper/vmlinuz\n");
+        // A second run changes nothing.
+        assert!(add_nopersistent(&dir).unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 

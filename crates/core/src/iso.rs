@@ -65,6 +65,9 @@ pub struct IsoImage {
     /// NTFS partition and do not count here.
     pub largest_file_bytes: u64,
     pub boot_method: BootMethod,
+    /// The image starts an Ubuntu-style live system (it has a `/casper` directory), which
+    /// finds its files by scanning for them rather than by volume label.
+    pub casper: bool,
 }
 
 impl IsoImage {

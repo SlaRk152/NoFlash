@@ -191,6 +191,7 @@ fn iso(name: &str, label: Option<&str>) -> IsoImage {
         uefi_bootable: true,
         largest_file_bytes: 1,
         boot_method: Default::default(),
+        casper: false,
     }
 }
 

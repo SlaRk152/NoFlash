@@ -797,17 +797,25 @@ pub fn resizepart_length(bytes: u64) -> u64 {
 /// the new size of the root partition, so that it takes the freed space back.
 /// `l` still lists the partition to be removed. `None` when it is not behind root,
 /// or another partition lies in between.
+///
+/// Root grows over the whole free run behind it: up to the start of the next partition
+/// (or the real end of the usable area), not just over the removed partition. That also
+/// takes back a gap left by a failed step (for example below a FAT32 partition whose data
+/// partition could not be created) and the bytes lost to alignment.
 pub fn grow_target(l: &DiskLayout, root_number: u32, removed: &Part) -> Option<u64> {
     let root = l.parts.iter().find(|p| p.number == root_number)?;
     if removed.number == root_number || removed.start < root.end() {
         return None;
     }
-    let blocked =
-        l.parts.iter().any(|p| p.number != root_number && p.number != removed.number && p.start < removed.end() && p.end() > root.end());
-    if blocked {
+    let others = || l.parts.iter().filter(|p| p.number != root_number && p.number != removed.number);
+    // Something between root and the removed partition: the space is not contiguous.
+    if others().any(|p| p.start < removed.start && p.end() > root.end()) {
         return None;
     }
-    Some(removed.end() - root.start)
+    // A table read without a usable end (0) still gives back the removed partition.
+    let usable = l.last_usable_end.max(removed.end());
+    let end = others().filter(|p| p.start >= removed.end()).map(|p| p.start).min().unwrap_or(usable);
+    Some(end - root.start)
 }
 
 /// Whether removing a partition with this GPT name gives space back to root.
@@ -1205,6 +1213,23 @@ mod tests {
     }
 
     #[test]
+    fn root_grows_over_a_gap_below_the_removed_partition_and_to_the_real_end() {
+        // root 1..101 MiB, a free gap 101..131 (the data partition that was never made), FAT32 131..181.
+        let mut l = layout_with(&[(MIB, 100 * MIB), (131 * MIB, 50 * MIB)]);
+        let fat = l.parts[1].clone();
+        // Nothing follows: root grows to the real end of the usable area, which is not aligned.
+        l.last_usable_end = 500 * GIB - 17 * 512;
+        assert_eq!(grow_target(&l, 1, &fat), Some(l.last_usable_end - MIB));
+        // Another partition behind it limits the growth to its start.
+        l.parts.push(Part { number: 3, node: "/dev/sda3".into(), start: 400 * MIB, size: 10 * MIB, ..fat.clone() });
+        assert_eq!(grow_target(&l, 1, &fat), Some(399 * MIB));
+        // A partition inside the gap blocks it.
+        l.parts.push(Part { number: 4, node: "/dev/sda4".into(), start: 110 * MIB, size: 5 * MIB, ..fat.clone() });
+        l.parts.sort_by_key(|p| p.start);
+        assert_eq!(grow_target(&l, 1, &fat), None);
+    }
+
+    #[test]
     fn root_grows_back_over_adjacent_removed_partition() {
         // root 1 MiB..101 MiB, noflash2 101..151, noflash1 151..201, other 300..400.
         let mut l = layout_with(&[(MIB, 100 * MIB), (101 * MIB, 50 * MIB), (151 * MIB, 50 * MIB), (300 * MIB, 100 * MIB)]);
@@ -1213,11 +1238,12 @@ mod tests {
         assert_eq!(grow_target(&l, 1, &second), Some(150 * MIB));
         // The one behind it cannot be given to root while another partition is in between.
         assert_eq!(grow_target(&l, 1, &first), None);
-        // After the first removal root is 150 MiB and the next one is adjacent.
+        // After the first removal root is 150 MiB and the next one is adjacent. Root also takes
+        // the free run behind it, up to the next partition.
         l.parts[0].size = 150 * MIB;
         l.parts.remove(1);
         let first = l.parts[1].clone();
-        assert_eq!(grow_target(&l, 1, &first), Some(200 * MIB));
+        assert_eq!(grow_target(&l, 1, &first), Some(299 * MIB));
         // A partition in front of root, or root itself, gives nothing back.
         let other = Part { number: 9, start: 0, size: MIB, ..first.clone() };
         assert_eq!(grow_target(&l, 1, &other), None);
@@ -1258,6 +1284,7 @@ mod tests {
             uefi_bootable: true,
             largest_file_bytes: 900 * MIB,
             boot_method: Default::default(),
+            casper: false,
         }
     }
 
@@ -1400,7 +1427,7 @@ mod tests {
         assert_eq!(grow_target(&l, 2, &fat), None);
         l.parts.retain(|x| x.number != 3);
         l.parts[1].size = data.end() - root.start;
-        assert_eq!(grow_target(&l, 2, &fat), Some(fat.end() - root.start));
+        assert_eq!(grow_target(&l, 2, &fat), Some(l.last_usable_end - root.start));
     }
 
     #[test]

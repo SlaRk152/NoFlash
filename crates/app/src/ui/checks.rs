@@ -274,7 +274,9 @@ fn uefi_check(isos: &[IsoImage]) -> CheckItem {
 fn label_check(isos: &[IsoImage]) -> Option<CheckItem> {
     let bad: Vec<&IsoImage> = isos
         .iter()
-        .filter(|i| !i.boot_method.is_nixos())
+        // NixOS is started from a copy of the image; casper scans for its files; split images point
+        // dracut at the data partition. None of them depends on the original label.
+        .filter(|i| !i.boot_method.is_nixos() && !i.casper && i.data_bytes().is_none())
         .filter(|i| i.volume_label.as_deref().is_some_and(|l| !noflash_disk::windows::fits_fat_label(l)))
         .collect();
     let first = bad.first()?;
@@ -335,6 +337,7 @@ mod tests {
             uefi_bootable: true,
             largest_file_bytes: 1,
             boot_method: Default::default(),
+            casper: false,
         }
     }
 
@@ -345,6 +348,12 @@ mod tests {
         assert_eq!(w.status, Status::Warn);
         assert!(w.detail.contains("some-long-label-26.11-x86_64") && w.detail.contains("FAT32 cannot hold"));
         assert!(label_check(&[iso(Some("lower"))]).is_some());
+        let mut ubuntu = iso(Some("Kubuntu 26.04.1 LTS amd64"));
+        ubuntu.casper = true;
+        assert!(label_check(&[ubuntu]).is_none());
+        let mut split = iso(Some("Nobara-44-KDE"));
+        split.boot_method = noflash_core::iso::BootMethod::SplitLive { flavor: noflash_core::iso::LiveFlavor::Dracut, data_bytes: 1 };
+        assert!(label_check(&[split]).is_none());
         let mut nixos = iso(Some("nixos-minimal-26.11-x86_64"));
         nixos.boot_method = noflash_core::iso::BootMethod::NixosIsoFile { unpacked_bytes: 1 };
         assert!(label_check(&[nixos]).is_none());

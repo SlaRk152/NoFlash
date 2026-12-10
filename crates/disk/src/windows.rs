@@ -598,6 +598,7 @@ mod tests {
             uefi_bootable: true,
             largest_file_bytes: 900 * MIB,
             boot_method: Default::default(),
+            casper: false,
         }
     }
 
@@ -740,6 +741,7 @@ mod tests {
             size_bytes: size,
             largest_file_bytes: 900 * MIB,
             boot_method: BootMethod::SplitLive { flavor: LiveFlavor::Dracut, data_bytes: data },
+            casper: false,
             ..labelled(&format!("{label}.iso"), Some(label))
         }
     }

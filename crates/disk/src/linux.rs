@@ -181,17 +181,24 @@ impl LinuxDiskManager {
     }
 }
 
-/// File system label and type of a device, from the udev database (no rights needed).
-fn lsblk_field(node: &str, column: &str) -> String {
-    run("lsblk", &["-n", "-o", column, node]).map(|o| o.lines().next().unwrap_or("").trim().to_owned()).unwrap_or_default()
+/// File system label and type of a device. `blkid -p` reads the device itself, so it sees a
+/// file system the moment `mkfs` has written it; the udev database that `lsblk` reads lags
+/// behind (a race that made a fresh partition look unformatted). Without root `blkid -p`
+/// cannot open the device, and `lsblk` answers from the udev database instead.
+fn probe_field(node: &str, tag: &str, lsblk_column: &str) -> String {
+    if is_elevated() && tool("blkid").is_ok() {
+        // Exit status 2 means "nothing found": an empty answer, not a failure.
+        return run("blkid", &["-p", "-s", tag, "-o", "value", node]).map(|o| o.trim().to_owned()).unwrap_or_default();
+    }
+    run("lsblk", &["-n", "-o", lsblk_column, node]).map(|o| o.lines().next().unwrap_or("").trim().to_owned()).unwrap_or_default()
 }
 
 fn fs_label(node: &str) -> String {
-    lsblk_field(node, "LABEL")
+    probe_field(node, "LABEL", "LABEL")
 }
 
 fn fs_type(node: &str) -> String {
-    lsblk_field(node, "FSTYPE")
+    probe_field(node, "TYPE", "FSTYPE")
 }
 
 /// An NTFS file system with a NoFlash data label.
@@ -201,12 +208,22 @@ fn is_data_volume(node: &str) -> bool {
 
 /// The FAT32 partition NoFlash made for a slot labelled `label`: NoFlash's GPT name and a FAT file system.
 fn fat_partition(p: &Probe, label: &str) -> Result<Part> {
-    let mut found = p.layout.parts.iter().filter(|x| layout::is_fat_name(x.name.as_deref()) && fs_type(&x.node) == "vfat" && fs_label(&x.node) == label);
-    match (found.next(), found.next()) {
-        (Some(part), None) => Ok(part.clone()),
-        (None, _) => Err(Error::Disk(format!("the NoFlash partition {label} was not found"))),
-        _ => Err(Error::Disk(format!("more than one NoFlash partition is labelled {label}"))),
+    // The partition was formatted a moment ago: give udev a few seconds to catch up.
+    let mut last = Error::Disk(format!("the NoFlash partition {label} was not found"));
+    for attempt in 0..10 {
+        if attempt > 0 {
+            settle();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let mut found =
+            p.layout.parts.iter().filter(|x| layout::is_fat_name(x.name.as_deref()) && fs_type(&x.node) == "vfat" && fs_label(&x.node) == label);
+        match (found.next(), found.next()) {
+            (Some(part), None) => return Ok(part.clone()),
+            (None, _) => {}
+            _ => last = Error::Disk(format!("more than one NoFlash partition is labelled {label}")),
+        }
     }
+    Err(last)
 }
 
 /// What a dry run says it would do for one partition.
@@ -471,10 +488,66 @@ mod real {
         run("resizepart", &[disk, &num(root.number), &layout::resizepart_length(new_size).to_string()]).map(|_| ())
     }
 
+    /// Reports a failed clean-up step on standard error instead of dropping it silently.
+    fn log<T>(what: &str, result: Result<T>) -> Option<T> {
+        match result {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("noflash: {what}: {e}");
+                None
+            }
+        }
+    }
+
+    /// Removes a partition from the kernel's view. udev may still hold the device for a moment
+    /// after `mkfs` or `wipefs`, which makes `partx --delete` fail with "busy", so it retries.
+    /// A kernel partition that stays behind would also stop root from growing back over it.
+    fn drop_kernel_partition(disk: &str, node: &str, number: u32) -> Result<()> {
+        settle();
+        let mut last = None;
+        for _ in 0..10 {
+            if !Path::new(node).exists() {
+                return Ok(());
+            }
+            match run("partx", &["--delete", "--nr", &num(number), disk]) {
+                Ok(_) => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            settle();
+        }
+        if !Path::new(node).exists() {
+            return Ok(());
+        }
+        Err(last.unwrap_or_else(|| Error::Disk(format!("{node} is still known to the kernel"))))
+    }
+
+    /// Takes a partition away completely: unmount, table entry, kernel entry. Every step is
+    /// tried even when an earlier one failed; failures are logged and the first is returned.
+    fn discard_partition(disk: &str, part: &Part) -> Result<()> {
+        let mut first: Option<Error> = None;
+        let mut keep = |what: &str, r: Result<()>| {
+            if let Err(e) = r {
+                eprintln!("noflash: {what}: {e}");
+                first.get_or_insert(e);
+            }
+        };
+        let unmounted = unmount_all(&part.node);
+        let unmount_failed = unmounted.is_err();
+        keep(&format!("unmounting {}", part.node), unmounted);
+        if unmount_failed {
+            // Still in use: do not pull the partition away from under whoever has it.
+            return Err(first.unwrap_or_else(|| Error::Disk(format!("{} is in use", part.node))));
+        }
+        keep(&format!("removing partition {} from the table", part.number), delete_entry(disk, part.number));
+        keep(&format!("removing partition {} from the kernel", part.number), drop_kernel_partition(disk, &part.node, part.number));
+        first.map_or(Ok(()), Err)
+    }
+
     /// Puts root back to its old size after a failed step: partition first, then the file system.
     fn undo_shrink(disk: &str, root: &Part, ss: u64) {
-        let _ = resize_root_partition(disk, root, root.size, ss);
-        let _ = run("btrfs", &["filesystem", "resize", "max", "/"]);
+        log("giving the root partition its size back", resize_root_partition(disk, root, root.size, ss));
+        log("growing the root file system back", run("btrfs", &["filesystem", "resize", "max", "/"]));
     }
 
     /// One partition to create.
@@ -542,9 +615,7 @@ mod real {
 
         let undo = |created: Option<&Part>| {
             if let Some(c) = created {
-                let _ = unmount_all(&c.node);
-                let _ = run("partx", &["--delete", "--nr", &num(c.number), disk]);
-                let _ = delete_entry(disk, c.number);
+                let _ = discard_partition(disk, c);
             }
             if let Some(r) = &shrunk_root {
                 undo_shrink(disk, r, ss);
@@ -661,21 +732,30 @@ mod real {
             None
         };
 
-        delete_entry(disk, part.number)?;
-        run("partx", &["--delete", "--nr", &num(part.number), disk])?;
+        // The kernel's entry goes whatever happened to the table entry, so no stale partition
+        // is left behind; a table entry that could not be deleted stops everything else.
+        let deleted = delete_entry(disk, part.number);
+        let dropped = drop_kernel_partition(disk, &part.node, part.number);
+        log("removing the partition from the kernel", dropped.as_ref().map(|_| ()).map_err(|e| Error::Disk(e.to_string())));
+        deleted?;
 
-        match grow {
+        let grown = match grow {
             Some((root, new_size)) => {
                 // Partition first, then the file system, which grows into the new room.
-                resize_root_partition(disk, &root, new_size, ss)?;
-                run("btrfs", &["filesystem", "resize", "max", "/"])?;
+                resize_root_partition(disk, &root, new_size, ss).and_then(|()| run("btrfs", &["filesystem", "resize", "max", "/"]).map(|_| ()))
             }
             None if layout::grows_root_back(part.name.as_deref()) => {
                 eprintln!("noflash: the freed space is not next to the root partition, so it stays unallocated");
+                Ok(())
             }
-            None => {}
-        }
-        Ok(())
+            None => Ok(()),
+        };
+        let grown = grown.map_err(|e| {
+            eprintln!("noflash: giving the space back to root failed: {e}");
+            e
+        });
+        dropped?;
+        grown
     }
 }
 
