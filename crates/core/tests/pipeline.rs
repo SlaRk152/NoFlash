@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use noflash_core::boot::{BootEntry, BootManager, BootMenuGuard, BootMenuSnapshot, MissingEntry, SecureBootState};
-use noflash_core::disk::{DiskManager, InstallPlan, IsoSlot, PartitionStyle, PreparedPartition, VolumeInfo};
-use noflash_core::iso::{IsoExtractor, IsoImage, IsoKind};
+use noflash_core::disk::{DataPlan, DiskManager, InstallPlan, IsoSlot, PartitionStyle, PreparedPartition, VolumeInfo};
+use noflash_core::iso::{DataTarget, IsoExtractor, IsoImage, IsoKind};
 use noflash_core::pipeline::{Services, remove_installed, run_install};
 use noflash_core::progress::{CancelToken, NoProgress, ProgressSink};
 use noflash_core::{Error, ExecutionMode, Result};
@@ -28,6 +28,16 @@ struct FakeDisk<'a> {
     fail_suspend: bool,
     /// Partition number whose removal fails.
     fail_remove: Option<u32>,
+    /// Slot whose data partition cannot be created.
+    fail_prepare_data: Option<usize>,
+}
+
+/// Partition numbers of data partitions start here (FAT32 ones are 5 + slot).
+const DATA_BASE: u32 = 50;
+
+/// "0" for the FAT32 partition of slot 0, "D0" for its data partition.
+fn short(p: &PreparedPartition) -> String {
+    if p.partition_number >= DATA_BASE { format!("D{}", p.partition_number - DATA_BASE) } else { format!("{}", p.partition_number - 5) }
 }
 struct FakeIso<'a> {
     log: &'a Log,
@@ -42,7 +52,7 @@ struct FakeBoot<'a> {
 }
 
 fn disk(log: &Log) -> FakeDisk<'_> {
-    FakeDisk { log, fail_prepare: None, fail_suspend: false, fail_remove: None }
+    FakeDisk { log, fail_prepare: None, fail_suspend: false, fail_remove: None, fail_prepare_data: None }
 }
 fn iso_fake(log: &Log) -> FakeIso<'_> {
     FakeIso { log, fail_extract: None, calls: Mutex::new(0) }
@@ -76,16 +86,35 @@ impl DiskManager for FakeDisk<'_> {
             mode: ExecutionMode::DryRun,
         })
     }
+    fn prepare_data(&self, plan: &InstallPlan, slot: usize, _: &dyn ProgressSink, _: &CancelToken) -> Result<PreparedPartition> {
+        self.log.push(format!("prepare_data{slot}"));
+        if self.fail_prepare_data == Some(slot) {
+            return Err(Error::Disk("prepare_data failed".into()));
+        }
+        let data = plan.slots[slot].data.as_ref().expect("a slot with data");
+        Ok(PreparedPartition {
+            disk_number: 0,
+            partition_number: DATA_BASE + slot as u32,
+            mount_path: PathBuf::from(format!("D{slot}")),
+            partition_guid: None,
+            label: data.label.clone(),
+            // Right below the FAT32 partition of the same slot.
+            offset_bytes: ((100 - slot as u64) << 30) - (1 << 29),
+            size_bytes: 1 << 29,
+            sector_size: 512,
+            mode: ExecutionMode::DryRun,
+        })
+    }
     fn suspend_bitlocker_once(&self, _: ExecutionMode) -> Result<()> {
         self.log.push("suspend");
         if self.fail_suspend { Err(Error::Disk("suspend failed".into())) } else { Ok(()) }
     }
     fn finish_partition(&self, p: &PreparedPartition, _: ExecutionMode) -> Result<()> {
-        self.log.push(format!("finish{}", p.partition_number - 5));
+        self.log.push(format!("finish{}", short(p)));
         Ok(())
     }
     fn remove(&self, p: &PreparedPartition, _: ExecutionMode) -> Result<()> {
-        self.log.push(format!("remove{}", p.partition_number - 5));
+        self.log.push(format!("remove{}", short(p)));
         if self.fail_remove == Some(p.partition_number) { Err(Error::Disk("busy".into())) } else { Ok(()) }
     }
 }
@@ -94,11 +123,21 @@ impl IsoExtractor for FakeIso<'_> {
     fn inspect(&self, _: &Path) -> Result<IsoImage> {
         unreachable!()
     }
-    fn extract(&self, _: &IsoImage, root: &Path, label: &str, _: ExecutionMode, _: &dyn ProgressSink, _: &CancelToken) -> Result<()> {
+    fn extract(
+        &self,
+        _: &IsoImage,
+        root: &Path,
+        label: &str,
+        data: Option<DataTarget<'_>>,
+        _: ExecutionMode,
+        _: &dyn ProgressSink,
+        _: &CancelToken,
+    ) -> Result<()> {
         let mut calls = self.calls.lock().unwrap();
         let n = *calls;
         *calls += 1;
-        self.log.push(format!("extract{n}@{}:{label}", root.display()));
+        let data = data.map_or(String::new(), |d| format!("+{}:{}", d.root.display(), d.label));
+        self.log.push(format!("extract{n}@{}:{label}{data}", root.display()));
         if self.fail_extract == Some(n) { Err(Error::InvalidIso("broken".into())) } else { Ok(()) }
     }
 }
@@ -165,6 +204,7 @@ fn plan_of(names: &[&str]) -> InstallPlan {
                 iso: iso(&format!("{n}.iso"), Some("SAME")),
                 name: (*n).to_owned(),
                 partition_bytes: 10,
+                data: None,
                 label: if names.len() == 1 { "NOFLASH".into() } else { format!("NOFLASH{}", i + 1) },
             })
             .collect(),
@@ -373,4 +413,94 @@ fn partitions_are_released_after_all_copies_and_before_boot_entries() {
     assert!(pos("extract1") < pos("finish0"));
     assert!(pos("finish0") < pos("finish1"));
     assert!(pos("finish1") < pos("add_entry"));
+}
+
+/// Like `plan_of`, with an NTFS data partition for the slots in `with_data`.
+fn plan_with_data(names: &[&str], with_data: &[usize]) -> InstallPlan {
+    let mut p = plan_of(names);
+    for &i in with_data {
+        p.slots[i].data = Some(DataPlan {
+            bytes: 7,
+            label: if i == with_data[0] { "NOFLASH-DATA".into() } else { format!("NOFLASH-DATA{}", i + 1) },
+        });
+    }
+    p
+}
+
+#[test]
+fn slot_with_data_partition_creates_it_right_after_the_fat32_one_and_copies_to_both() {
+    let log = Log::default();
+    let (d, i, b) = (disk(&log), iso_fake(&log), boot(&log));
+    let p = plan_with_data(&["kubuntu", "fedora"], &[0]);
+    assert_eq!(p.total_bytes(), 10 + 7 + 10);
+    assert_eq!(p.slots[0].total_bytes(), 17);
+    let out = run(&d, &i, &b, &p).unwrap();
+    assert_eq!(
+        log.get(),
+        [
+            "snapshot",
+            "prepare0",
+            "prepare_data0",
+            "prepare1",
+            "extract0@X0:NOFLASH1+D0:NOFLASH-DATA",
+            "extract1@X1:NOFLASH2",
+            "finish0",
+            "finishD0",
+            "finish1",
+            "add_entry7:NoFlash: kubuntu",
+            "add_entry8:NoFlash: fedora",
+            "set_boot_next7",
+        ]
+    );
+    assert_eq!(out.slots[0].data_partition.as_ref().unwrap().label, "NOFLASH-DATA");
+    assert!(out.slots[1].data_partition.is_none());
+}
+
+#[test]
+fn data_prepare_failure_rolls_back_the_fat32_partitions_made_so_far() {
+    let log = Log::default();
+    let (mut d, i, b) = (disk(&log), iso_fake(&log), boot(&log));
+    d.fail_prepare_data = Some(1);
+    assert!(run(&d, &i, &b, &plan_with_data(&["a", "b"], &[0, 1])).is_err());
+    assert_eq!(log.get(), ["snapshot", "prepare0", "prepare_data0", "prepare1", "prepare_data1", "remove1", "removeD0", "remove0"]);
+}
+
+#[test]
+fn extract_failure_removes_data_partitions_before_their_fat32_ones_last_slot_first() {
+    let log = Log::default();
+    let (d, mut i, b) = (disk(&log), iso_fake(&log), boot(&log));
+    i.fail_extract = Some(1);
+    assert!(run(&d, &i, &b, &plan_with_data(&["a", "b"], &[0, 1])).is_err());
+    let all = log.get();
+    let tail: Vec<_> = all.iter().skip_while(|l| !l.starts_with("remove")).cloned().collect();
+    assert_eq!(tail, ["removeD1", "remove1", "removeD0", "remove0"]);
+}
+
+#[test]
+fn cleanup_with_two_partitions_per_slot_goes_nearest_the_system_volume_first() {
+    let log = Log::default();
+    let (d, i, b) = (disk(&log), iso_fake(&log), boot(&log));
+    let out = run(&d, &i, &b, &plan_with_data(&["ubuntu", "fedora", "mint"], &[0, 2])).unwrap();
+    let before = log.get().len();
+    let report = remove_installed(&b, &d, &out.slots, ExecutionMode::DryRun);
+    assert!(report.error.is_none());
+    assert_eq!(report.removed.len(), 3);
+    // Slot 2 is lowest on the disk; inside a slot the data partition lies below the FAT32 one.
+    assert_eq!(
+        log.get()[before..],
+        ["remove_entry9", "removeD2", "remove2", "remove_entry8", "remove1", "remove_entry7", "removeD0", "remove0"]
+    );
+}
+
+#[test]
+fn cleanup_stops_when_a_data_partition_cannot_be_removed() {
+    let log = Log::default();
+    let (mut d, i, b) = (disk(&log), iso_fake(&log), boot(&log));
+    let out = run(&d, &i, &b, &plan_with_data(&["ubuntu", "fedora"], &[1])).unwrap();
+    d.fail_remove = Some(DATA_BASE + 1);
+    let before = log.get().len();
+    let report = remove_installed(&b, &d, &out.slots, ExecutionMode::DryRun);
+    assert!(report.error.is_some() && report.removed.is_empty());
+    // The data partition is the first one on the disk: the FAT32 partition above it stays.
+    assert_eq!(log.get()[before..], ["remove_entry8", "removeD1"]);
 }

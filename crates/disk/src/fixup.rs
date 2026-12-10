@@ -56,6 +56,31 @@ pub fn retarget_labels(root: &Path, iso_label: &str, new_label: &str) -> Result<
     Ok(changed)
 }
 
+/// Split dracut live images (Fedora, Nobara): the squashfs sits on the NTFS data partition,
+/// so the kernel's `root=live:CDLABEL=<iso label>` and `root=live:LABEL=<iso label>` become
+/// `root=live:LABEL=<data_label>`. Only those kernel parameters change: GRUB's
+/// `search --label <iso label>` must keep finding the FAT32 partition (see
+/// [`retarget_labels`], which has to run afterwards). Returns the files changed.
+pub fn point_live_root_at(root: &Path, iso_label: Option<&str>, data_label: &str) -> Result<Vec<PathBuf>> {
+    let mut changed = Vec::new();
+    let Some(iso_label) = iso_label.filter(|l| !l.is_empty()) else { return Ok(changed) };
+    let to = format!("root=live:LABEL={data_label}");
+    // GRUB configs spell a space in a label as the four characters `\x20`.
+    let escaped = iso_label.replace(' ', "\\x20");
+    let mut from: Vec<String> = Vec::new();
+    for spelled in [escaped.as_str(), iso_label] {
+        for key in ["root=live:CDLABEL=", "root=live:LABEL="] {
+            let candidate = format!("{key}{spelled}");
+            if !from.contains(&candidate) {
+                from.push(candidate);
+            }
+        }
+    }
+    let pairs: Vec<(&[u8], &[u8])> = from.iter().map(|f| (f.as_bytes(), to.as_bytes())).collect();
+    walk(root, 0, &pairs, &mut changed)?;
+    Ok(changed)
+}
+
 /// The kernel parameters that make the NixOS initrd loop-mount `/nixos.iso` from the
 /// NoFlash partition (labelled `label`), so udev creates the by-label link the image
 /// waits for. Replaces `${isoboot}` in NixOS boot configs.
@@ -119,6 +144,63 @@ mod tests {
             text,
             "linux /boot/bzImage init=/x rd.systemd.mount-extra=LABEL=NIXOS_ISO:/sysroot/noflash:vfat:ro rd.systemd.mount-extra=/sysroot/noflash/nixos.iso:/sysroot/noflash-iso:iso9660:ro,loop,x-systemd.requires-mounts-for=/sysroot/noflash quiet\n"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dracut_cmdline_goes_to_the_data_partition_and_search_stays_on_fat32() {
+        let dir = std::env::temp_dir().join(format!("noflash-split-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("EFI/BOOT")).unwrap();
+        fs::create_dir_all(dir.join("boot/grub2")).unwrap();
+        fs::create_dir_all(dir.join("loader/entries")).unwrap();
+        let grub = "search --no-floppy --set=root -l 'Nobara-44'\n\
+                    menuentry 'Start Nobara-44' --class fedora {\n\
+                    \tlinux /images/pxeboot/vmlinuz root=live:CDLABEL=Nobara-44 rd.live.image quiet\n\
+                    \tinitrd /images/pxeboot/initrd.img\n}\n\
+                    menuentry 'Test' {\n\tlinux /images/pxeboot/vmlinuz root=live:LABEL=Nobara-44 rd.live.check\n}\n";
+        fs::write(dir.join("EFI/BOOT/grub.cfg"), grub).unwrap();
+        fs::write(dir.join("boot/grub2/grub.cfg"), grub).unwrap();
+        fs::write(dir.join("loader/entries/nobara.conf"), "options root=live:CDLABEL=Nobara-44 rd.live.image\n").unwrap();
+        fs::write(dir.join("notes.txt"), "root=live:CDLABEL=Nobara-44").unwrap();
+
+        // Kernel parameters first (as the extractor does), then the usual label retargeting.
+        let changed = point_live_root_at(&dir, Some("Nobara-44"), "NOFLASH-DATA").unwrap();
+        assert_eq!(changed.len(), 3);
+        retarget_labels(&dir, "Nobara-44", "NOFLASH").unwrap();
+
+        let want = "search --no-floppy --set=root -l 'NOFLASH'\n\
+                    menuentry 'Start NOFLASH' --class fedora {\n\
+                    \tlinux /images/pxeboot/vmlinuz root=live:LABEL=NOFLASH-DATA rd.live.image quiet\n\
+                    \tinitrd /images/pxeboot/initrd.img\n}\n\
+                    menuentry 'Test' {\n\tlinux /images/pxeboot/vmlinuz root=live:LABEL=NOFLASH-DATA rd.live.check\n}\n";
+        assert_eq!(fs::read_to_string(dir.join("EFI/BOOT/grub.cfg")).unwrap(), want);
+        assert_eq!(fs::read_to_string(dir.join("boot/grub2/grub.cfg")).unwrap(), want);
+        assert_eq!(
+            fs::read_to_string(dir.join("loader/entries/nobara.conf")).unwrap(),
+            "options root=live:LABEL=NOFLASH-DATA rd.live.image\n"
+        );
+        // Not a boot config: untouched.
+        assert_eq!(fs::read_to_string(dir.join("notes.txt")).unwrap(), "root=live:CDLABEL=Nobara-44");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dracut_cmdline_handles_escaped_spaces_and_a_label_that_already_fits() {
+        let dir = std::env::temp_dir().join(format!("noflash-split2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("grub.cfg"), "search -l 'Fedora WS 45'\nlinux /vmlinuz root=live:CDLABEL=Fedora\\x20WS\\x2045 rd.live.image\n").unwrap();
+        // The `\x20` spelling of the label is found; the plain `search -l` line is not touched.
+        point_live_root_at(&dir, Some("Fedora WS 45"), "NOFLASH-DATA").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("grub.cfg")).unwrap(),
+            "search -l 'Fedora WS 45'\nlinux /vmlinuz root=live:LABEL=NOFLASH-DATA rd.live.image\n"
+        );
+        // Same label for FAT32 and ISO: retargeting does nothing, the cmdline already moved.
+        assert!(retarget_labels(&dir, "Fedora WS 45", "Fedora WS 45").unwrap().is_empty());
+        // Without an ISO label there is nothing to find.
+        assert!(point_live_root_at(&dir, None, "NOFLASH-DATA").unwrap().is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 

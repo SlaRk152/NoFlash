@@ -13,6 +13,8 @@ struct Fake {
     entries: Vec<FoundEntry>,
     partitions: Vec<PreparedPartition>,
     orphans: Vec<PreparedPartition>,
+    /// NTFS data partitions, found by position next to a FAT32 partition.
+    data: Vec<PreparedPartition>,
     log: Mutex<Vec<String>>,
 }
 
@@ -63,6 +65,9 @@ impl DiskManager for Fake {
     }
     fn find_partition(&self, guid: &str) -> Result<Option<PreparedPartition>> {
         Ok(self.partitions.iter().find(|p| p.partition_guid.as_deref() == Some(guid)).cloned())
+    }
+    fn find_data_partition(&self, fat: &PreparedPartition) -> Result<Option<PreparedPartition>> {
+        Ok(self.data.iter().find(|d| d.offset_bytes + d.size_bytes == fat.offset_bytes).cloned())
     }
     fn find_orphans(&self, known: &[PreparedPartition]) -> Result<Vec<PreparedPartition>> {
         Ok(self.orphans.iter().filter(|o| !known.iter().any(|k| k.partition_guid == o.partition_guid)).cloned().collect())
@@ -130,6 +135,27 @@ fn removal_handles_missing_parts_and_goes_lowest_offset_first() {
     assert!(report.error.is_none() && report.removed.len() == 3);
     // The entry without a partition first, then lowest offset first.
     assert_eq!(*fake.log.lock().unwrap(), ["entry8", "entry4", "part6", "entry3", "part5"]);
+}
+
+#[test]
+fn data_partition_is_paired_and_removed_before_its_fat32_partition() {
+    // Slot a: FAT32 part 5 at LBA 8192, data part 6 right below it (LBA 8192 - 2048).
+    // Slot b: FAT32 part 7 at LBA 2048 (the lowest), no data partition.
+    let data = part(6, "gd", 8192 - 2048);
+    let fake = Fake {
+        entries: vec![found(3, "NoFlash: kubuntu", "g1", 5, 8192), found(4, "NoFlash: mint", "g2", 7, 2048)],
+        partitions: vec![part(5, "g1", 8192), part(7, "g2", 2048)],
+        data: vec![data],
+        ..Fake::default()
+    };
+    let slots = discover_installed(&fake, &fake).unwrap();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0].data_partition.as_ref().unwrap().partition_number, 6);
+    assert!(slots[1].data_partition.is_none());
+    let report = remove_installed(&fake, &fake, &slots, ExecutionMode::Real);
+    assert!(report.error.is_none() && report.removed.len() == 2);
+    // Slot b is nearest the system volume; then slot a's data partition, then its FAT32 partition.
+    assert_eq!(*fake.log.lock().unwrap(), ["entry4", "part7", "entry3", "part6", "part5"]);
 }
 
 #[test]

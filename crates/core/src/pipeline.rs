@@ -3,7 +3,7 @@
 
 use crate::boot::{entry_description, BootEntry, BootManager, BootMenuGuard, ENTRY_PREFIX};
 use crate::disk::{DiskManager, InstallPlan, PreparedPartition, MAX_SLOTS};
-use crate::iso::IsoExtractor;
+use crate::iso::{DataTarget, IsoExtractor};
 use crate::progress::{CancelToken, ProgressEvent, ProgressSink, Stage};
 use crate::{ExecutionMode, Result};
 
@@ -20,6 +20,8 @@ pub struct Services<'a> {
 pub struct InstalledSlot {
     pub name: String,
     pub partition: Option<PreparedPartition>,
+    /// The NTFS partition for files of 4 GiB or more, when the image needed one.
+    pub data_partition: Option<PreparedPartition>,
     pub boot_entry: Option<BootEntry>,
 }
 
@@ -60,6 +62,8 @@ pub fn run_install(
     }
 
     let mut partitions: Vec<PreparedPartition> = Vec::new();
+    // Parallel to `partitions`; one shorter while a slot's data partition is being created.
+    let mut data_partitions: Vec<Option<PreparedPartition>> = Vec::new();
     let mut entries: Vec<BootEntry> = Vec::new();
 
     let result = (|| -> Result<()> {
@@ -67,6 +71,12 @@ pub fn run_install(
         for i in 0..count {
             cancel.check()?;
             partitions.push(services.disk.prepare(plan, i, progress, cancel)?);
+            // The data partition goes right below its FAT32 partition.
+            let data = match plan.slots[i].data {
+                Some(_) => Some(services.disk.prepare_data(plan, i, progress, cancel)?),
+                None => None,
+            };
+            data_partitions.push(data);
         }
         for (i, (slot, partition)) in plan.slots.iter().zip(&partitions).enumerate() {
             cancel.check()?;
@@ -76,7 +86,8 @@ pub fn run_install(
                         .with_message(format!("Copying image {} of {count}: {}", i + 1, slot.name)),
                 );
             }
-            services.iso.extract(&slot.iso, &partition.mount_path, &slot.label, partition.mode, progress, cancel)?;
+            let data = data_partitions[i].as_ref().map(|d| DataTarget { root: &d.mount_path, label: &d.label });
+            services.iso.extract(&slot.iso, &partition.mount_path, &slot.label, data, partition.mode, progress, cancel)?;
         }
         cancel.check()?;
         progress.report(ProgressEvent::new(Stage::ConfiguringBoot));
@@ -84,8 +95,11 @@ pub fn run_install(
             services.disk.suspend_bitlocker_once(plan.mode)?;
             cancel.check()?;
         }
-        for partition in &partitions {
+        for (partition, data) in partitions.iter().zip(&data_partitions) {
             services.disk.finish_partition(partition, plan.mode)?;
+            if let Some(data) = data {
+                services.disk.finish_partition(data, plan.mode)?;
+            }
         }
         for (slot, partition) in plan.slots.iter().zip(&partitions) {
             entries.push(services.boot.add_entry(partition, &entry_description(&slot.name), plan.mode)?);
@@ -100,10 +114,12 @@ pub fn run_install(
                 .slots
                 .iter()
                 .zip(partitions)
+                .zip(data_partitions)
                 .zip(entries)
-                .map(|((s, partition), boot_entry)| InstalledSlot {
+                .map(|(((s, partition), data_partition), boot_entry)| InstalledSlot {
                     name: s.name.clone(),
                     partition: Some(partition),
+                    data_partition,
                     boot_entry: Some(boot_entry),
                 })
                 .collect();
@@ -114,7 +130,11 @@ pub fn run_install(
             for entry in entries.iter().rev() {
                 let _ = services.boot.remove_entry(entry, plan.mode);
             }
-            for partition in partitions.iter().rev() {
+            // Last created first: a slot's data partition lies below its FAT32 partition.
+            for (i, partition) in partitions.iter().enumerate().rev() {
+                if let Some(Some(data)) = data_partitions.get(i) {
+                    let _ = services.disk.remove(data, plan.mode);
+                }
                 let _ = services.disk.remove(partition, plan.mode);
             }
             Err(err)
@@ -132,9 +152,10 @@ pub struct RemoveReport {
 }
 
 /// Removes the boot entries and partitions of installed slots. Each slot's entry goes
-/// before its partition, so the firmware never points at a missing partition. NoFlash
-/// stacks its partitions right after the system volume, so slots go from the one next
-/// to that volume outwards (lowest offset first): every freed gap then lies next to the
+/// before its partitions, so the firmware never points at a missing partition. NoFlash
+/// stacks its partitions right after the system volume (a slot's data partition right
+/// below its FAT32 one), so slots go from the one next to that volume outwards and the
+/// partitions of a slot lowest offset first: every freed gap then lies next to the
 /// volume that grows into it. Stops at the first error.
 pub fn remove_installed(
     boot: &dyn BootManager,
@@ -144,7 +165,10 @@ pub fn remove_installed(
 ) -> RemoveReport {
     let mut order: Vec<usize> = (0..slots.len()).collect();
     // Slots without a partition have nothing on the disk: they go first.
-    order.sort_by_key(|&i| slots[i].partition.as_ref().map(|p| (p.disk_number, p.offset_bytes)));
+    order.sort_by_key(|&i| {
+        let s = &slots[i];
+        s.partition.iter().chain(&s.data_partition).map(|p| (p.disk_number, p.offset_bytes)).min()
+    });
     let mut removed = Vec::new();
     for i in order {
         let slot = &slots[i];
@@ -152,7 +176,9 @@ pub fn remove_installed(
             if let Some(entry) = &slot.boot_entry {
                 boot.remove_entry(entry, mode)?;
             }
-            if let Some(partition) = &slot.partition {
+            let mut parts: Vec<&PreparedPartition> = slot.data_partition.iter().chain(&slot.partition).collect();
+            parts.sort_by_key(|p| p.offset_bytes);
+            for partition in parts {
                 disk.remove(partition, mode)?;
             }
             Ok(())
@@ -190,13 +216,23 @@ pub fn discover_installed(boot: &dyn BootManager, disk: &dyn DiskManager) -> Res
             }),
             None => None,
         };
-        slots.push(InstalledSlot { name: slot_name(&found.entry.description), partition, boot_entry: Some(found.entry) });
+        let data_partition = match &partition {
+            Some(p) => disk.find_data_partition(p)?,
+            None => None,
+        };
+        slots.push(InstalledSlot {
+            name: slot_name(&found.entry.description),
+            partition,
+            data_partition,
+            boot_entry: Some(found.entry),
+        });
     }
     let known: Vec<PreparedPartition> = slots.iter().filter_map(|s| s.partition.clone()).collect();
     for partition in disk.find_orphans(&known)? {
         slots.push(InstalledSlot {
             name: format!("{} (no boot entry)", partition.label),
             partition: Some(partition),
+            data_partition: None,
             boot_entry: None,
         });
     }

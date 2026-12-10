@@ -11,14 +11,20 @@ pub const FAT32_MAX_VOLUME: u64 = 32 * GIB;
 /// FAT32 cannot hold a file of 4 GiB or more.
 pub const FAT32_MAX_FILE: u64 = 4 * GIB - 1;
 
-/// The refusal for an image with a file FAT32 cannot hold. Such images (for example
-/// Fedora-based live images such as Nobara, whose `LiveOS/squashfs.img` is one file of
-/// several GiB) cannot be split: the initrd looks for that one file.
+/// The refusal for an image with a file FAT32 cannot hold that NoFlash cannot move to a
+/// second partition. Only Ubuntu-style (casper) and Fedora-style (dracut) live images can
+/// find their big file on another partition; for any other image the file cannot be split.
 pub fn too_big_for_fat32(largest_file: u64) -> String {
     format!(
-        "the image holds a file of {:.1} GiB, but FAT32 (the only file system every UEFI firmware can boot from) cannot store a file of 4 GiB or more, and the image's live system cannot be split into smaller files",
+        "the image holds a file of {:.1} GiB, but FAT32 (the only file system every UEFI firmware can boot from) cannot store a file of 4 GiB or more, and this image's live system cannot be split into smaller files or find that file on a second partition",
         largest_file as f64 / GIB as f64
     )
+}
+
+/// Size of the NTFS data partition for `data_bytes` of files: a margin of 64 MiB plus 1%
+/// for NTFS metadata, rounded up to whole MiB.
+pub fn data_partition_size(data_bytes: u64) -> u64 {
+    (data_bytes + 64 * MIB + data_bytes / 100).div_ceil(MIB) * MIB
 }
 /// Free space that must stay on the system volume after shrinking.
 pub const KEEP_FREE: u64 = 10 * GIB;
@@ -43,10 +49,16 @@ pub fn total_size(sizes: &[u64]) -> u64 {
 /// Checks that all partitions fit: each obeys the FAT32 volume limit, and together
 /// they leave [`KEEP_FREE`] free on `vol` and stay within what Windows lets it shrink.
 pub fn check_room_all(vol: &VolumeInfo, sizes: &[u64]) -> Result<()> {
-    if sizes.iter().any(|&s| s > FAT32_MAX_VOLUME) {
+    check_room_split(vol, sizes, &[])
+}
+
+/// Like [`check_room_all`] for FAT32 partitions of `fat` sizes plus NTFS data partitions of
+/// `data` sizes (which have no 32 GiB limit).
+pub fn check_room_split(vol: &VolumeInfo, fat: &[u64], data: &[u64]) -> Result<()> {
+    if fat.iter().any(|&s| s > FAT32_MAX_VOLUME) {
         return Err(Error::Unsupported("the image is too large for a FAT32 partition (over 32 GiB)".into()));
     }
-    let total = total_size(sizes);
+    let total = total_size(fat) + total_size(data);
     let needed = total + KEEP_FREE;
     if vol.free_bytes < needed {
         return Err(Error::InsufficientSpace { needed, available: vol.free_bytes });
@@ -83,6 +95,38 @@ mod tests {
         let s = partition_size(big);
         assert_eq!(s % MIB, 0);
         assert!(s >= big + big / 20);
+    }
+
+    #[test]
+    fn data_partition_has_a_margin_and_alignment() {
+        // 64 MiB plus 1%, whole MiB.
+        assert_eq!(data_partition_size(7 * GIB), (7 * GIB + 64 * MIB + 7 * GIB / 100).div_ceil(MIB) * MIB);
+        assert_eq!(data_partition_size(0), 64 * MIB);
+        for bytes in [1, 4 * GIB + 7, 7 * GIB + 123_456_789] {
+            let s = data_partition_size(bytes);
+            assert_eq!(s % MIB, 0);
+            assert!(s >= bytes + 64 * MIB + bytes / 100);
+            assert!(s < bytes + 65 * MIB + bytes / 100);
+        }
+    }
+
+    #[test]
+    fn split_room_check_adds_data_and_limits_only_fat32() {
+        let fat = partition_size(GIB);
+        let data = data_partition_size(7 * GIB);
+        let free = fat + data + KEEP_FREE;
+        assert!(check_room_split(&vol(free, None), &[fat], &[data]).is_ok());
+        assert!(matches!(check_room_split(&vol(free - MIB, None), &[fat], &[data]), Err(Error::InsufficientSpace { .. })));
+        assert!(matches!(check_room_split(&vol(500 * GIB, Some(fat)), &[fat], &[data]), Err(Error::InsufficientSpace { .. })));
+        // 40 GiB of NTFS is fine, 40 GiB of FAT32 is not.
+        assert!(check_room_split(&vol(500 * GIB, None), &[fat], &[40 * GIB]).is_ok());
+        assert!(matches!(check_room_split(&vol(500 * GIB, None), &[40 * GIB], &[]), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn refusal_message_names_the_size() {
+        let m = too_big_for_fat32(5 * GIB);
+        assert!(m.contains("5.0 GiB") && m.contains("4 GiB"));
     }
 
     #[test]

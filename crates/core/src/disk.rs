@@ -30,6 +30,19 @@ pub enum PartitionStyle {
 /// Most images one install can take: one partition and one boot entry each.
 pub const MAX_SLOTS: usize = 4;
 
+/// Label prefix of the NTFS data partitions NoFlash creates: "NOFLASH-DATA", "NOFLASH-DATA2"...
+/// Discovery after a restart recognises a data partition by it.
+pub const DATA_LABEL_PREFIX: &str = "NOFLASH-DATA";
+
+/// The second partition of a slot: NTFS, for files of 4 GiB or more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataPlan {
+    /// Size of the NTFS partition.
+    pub bytes: u64,
+    /// Its label, unique within one install (see [`DATA_LABEL_PREFIX`]).
+    pub label: String,
+}
+
 /// One image and the partition it gets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IsoSlot {
@@ -41,6 +54,15 @@ pub struct IsoSlot {
     /// Label of the new partition. Unique within one install: the ISO's own label
     /// when it is valid and not taken, otherwise "NOFLASH" (one image) or "NOFLASH1", "NOFLASH2"...
     pub label: String,
+    /// An extra NTFS partition for files FAT32 cannot store, created right below the FAT32 one.
+    pub data: Option<DataPlan>,
+}
+
+impl IsoSlot {
+    /// What this slot takes from the system volume: the FAT32 partition and the data partition.
+    pub fn total_bytes(&self) -> u64 {
+        self.partition_bytes + self.data.as_ref().map_or(0, |d| d.bytes)
+    }
 }
 
 /// What NoFlash is about to do, shown to the user before anything changes.
@@ -61,7 +83,7 @@ pub struct InstallPlan {
 impl InstallPlan {
     /// How much the source volume shrinks in total.
     pub fn total_bytes(&self) -> u64 {
-        self.slots.iter().map(|s| s.partition_bytes).sum()
+        self.slots.iter().map(IsoSlot::total_bytes).sum()
     }
 }
 
@@ -94,8 +116,8 @@ pub trait DiskManager: Send + Sync {
     /// and builds a plan for one partition per image. Changes nothing.
     fn plan(&self, isos: &[IsoImage], mode: ExecutionMode) -> Result<InstallPlan>;
 
-    /// Shrinks the source volume by the size of `plan.slots[slot]`, creates and formats
-    /// its FAT32 partition and mounts it. Does not copy files. Called once per slot,
+    /// Shrinks the source volume by the size of the FAT32 partition of `plan.slots[slot]`,
+    /// creates and formats it and mounts it. Does not copy files. Called once per slot,
     /// in order: each partition is created right below the previous one.
     fn prepare(
         &self,
@@ -104,6 +126,28 @@ pub trait DiskManager: Send + Sync {
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<PreparedPartition>;
+
+    /// Only for a slot with `data`: shrinks the source volume by the data partition's size
+    /// and creates, formats (NTFS) and mounts it right below the FAT32 partition of the same
+    /// slot, so call it right after `prepare` for that slot. Does not copy files.
+    fn prepare_data(
+        &self,
+        _plan: &InstallPlan,
+        _slot: usize,
+        _progress: &dyn ProgressSink,
+        _cancel: &CancelToken,
+    ) -> Result<PreparedPartition> {
+        Err(crate::Error::Unsupported(
+            "this platform cannot create the NTFS partition that an image with a file of 4 GiB or more needs".into(),
+        ))
+    }
+
+    /// Finds the NTFS data partition NoFlash created for the FAT32 partition `fat`: the one
+    /// that ends where `fat` begins and carries a [`DATA_LABEL_PREFIX`] label. Read-only.
+    /// `None` when the slot has none.
+    fn find_data_partition(&self, _fat: &PreparedPartition) -> Result<Option<PreparedPartition>> {
+        Ok(None)
+    }
 
     /// Suspends BitLocker on the system volume for exactly one restart, so the
     /// boot configuration change does not trigger the recovery-key prompt.

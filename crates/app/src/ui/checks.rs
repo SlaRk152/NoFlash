@@ -291,7 +291,18 @@ fn label_check(isos: &[IsoImage]) -> Option<CheckItem> {
 
 fn fat32_check(isos: &[IsoImage]) -> CheckItem {
     let bad: Vec<&IsoImage> = isos.iter().filter(|i| i.largest_file_bytes >= FAT32_LIMIT).collect();
-    if bad.is_empty() {
+    let split: Vec<&IsoImage> = isos.iter().filter(|i| i.data_bytes().is_some()).collect();
+    if bad.is_empty() && !split.is_empty() {
+        let prefix = if isos.len() == 1 { String::new() } else { format!("{}: ", names(&split)) };
+        let big = format_bytes(split.iter().filter_map(|i| i.data_bytes()).max().unwrap_or(0));
+        CheckItem::new(
+            "Fits on FAT32",
+            Status::Pass,
+            format!(
+                "{prefix}The image holds files of 4 GiB or more, which FAT32 cannot store. NoFlash puts them on a second NTFS partition (about {big}) next to the FAT32 one."
+            ),
+        )
+    } else if bad.is_empty() {
         let largest = isos.iter().map(|i| i.largest_file_bytes).max().unwrap_or(0);
         CheckItem::new(
             "Fits on FAT32",

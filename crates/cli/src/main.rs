@@ -85,7 +85,17 @@ fn run(args: &[String]) -> Result<(), String> {
         plan.source_volume.filesystem, plan.source_volume.size_bytes, plan.source_volume.free_bytes, plan.source_volume.max_shrink_bytes
     );
     for (n, s) in plan.slots.iter().enumerate() {
-        println!("slot {n}: {} -> label {} ({} MiB)", s.name, s.label, s.partition_bytes >> 20);
+        match &s.data {
+            Some(d) => println!(
+                "slot {n}: {} -> label {} ({} MiB) plus NTFS {} ({} MiB) for files of 4 GiB or more",
+                s.name,
+                s.label,
+                s.partition_bytes >> 20,
+                d.label,
+                d.bytes >> 20
+            ),
+            None => println!("slot {n}: {} -> label {} ({} MiB)", s.name, s.label, s.partition_bytes >> 20),
+        }
     }
 
     let services = Services { disk: &disk, iso: &iso, boot: &boot, boot_guard: &boot };
@@ -99,6 +109,9 @@ fn run(args: &[String]) -> Result<(), String> {
             s.partition.as_ref().map_or(0, |p| p.size_bytes) >> 20,
             s.boot_entry
         );
+        if let Some(d) = &s.data_partition {
+            println!("  data partition {} label {} at {} ({} MiB)", d.partition_number, d.label, d.offset_bytes, d.size_bytes >> 20);
+        }
     }
     println!("BootNext -> slot {}", out.boot_next);
     Ok(())
@@ -148,7 +161,10 @@ fn describe(s: &noflash_core::pipeline::InstalledSlot) -> String {
     let part = s.partition.as_ref().map_or("partition gone".to_owned(), |p| {
         format!("partition {} label {} at {} size {} MiB", p.partition_number, p.label, p.offset_bytes, p.size_bytes >> 20)
     });
-    format!("{entry}; {part}")
+    let data = s.data_partition.as_ref().map_or(String::new(), |p| {
+        format!("; data partition {} label {} at {} size {} MiB", p.partition_number, p.label, p.offset_bytes, p.size_bytes >> 20)
+    });
+    format!("{entry}; {part}{data}")
 }
 
 fn status() -> Result<(), String> {
@@ -188,7 +204,7 @@ fn remove(rest: &[String]) -> Result<(), String> {
                 let by_part = w
                     .strip_prefix("part")
                     .and_then(|n| n.parse::<u32>().ok())
-                    .is_some_and(|n| s.partition.as_ref().is_some_and(|p| p.partition_number == n));
+                    .is_some_and(|n| s.partition.iter().chain(&s.data_partition).any(|p| p.partition_number == n));
                 by_entry || by_part
             })
         })

@@ -102,7 +102,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 fn removal_list(l: &crate::ui::Leftovers) -> Element<'_, Message> {
     // The same order `remove_installed` uses: slots without a partition first, then the lowest offset first.
     let mut order: Vec<_> = l.slots.iter().collect();
-    order.sort_by_key(|s| s.partition.as_ref().map(|p| (p.disk_number, p.offset_bytes)));
+    order.sort_by_key(|s| s.partition.iter().chain(&s.data_partition).map(|p| (p.disk_number, p.offset_bytes)).min());
     let mut list = column![].spacing(6);
     let mut n = 1;
     for slot in order {
@@ -110,23 +110,24 @@ fn removal_list(l: &crate::ui::Leftovers) -> Element<'_, Message> {
             list = list.push(text(format!("{n}.  Remove the boot entry \"{}\" (Boot{:04X}).", entry.description, entry.id)).size(14));
             n += 1;
         }
-        match &slot.partition {
-            Some(p) => {
-                let on_disk = if platform::LINUX { String::new() } else { format!(" on disk {}", p.disk_number) };
-                list = list.push(
-                    text(format!(
-                        "{n}.  Delete partition {}{on_disk} ({}, {}) and give the space back.",
-                        p.partition_number,
-                        p.label,
-                        format_bytes(p.size_bytes)
-                    ))
-                    .size(14),
-                );
-                n += 1;
-            }
-            None => {
-                list = list.push(text(format!("      (the partition of \"{}\" no longer exists)", slot.name)).size(13).color(theme::muted()));
-            }
+        // The data partition (NTFS, for files of 4 GiB or more) lies below the FAT32 one: it goes first.
+        let mut parts: Vec<&noflash_core::disk::PreparedPartition> = slot.data_partition.iter().chain(&slot.partition).collect();
+        parts.sort_by_key(|p| p.offset_bytes);
+        for p in &parts {
+            let on_disk = if platform::LINUX { String::new() } else { format!(" on disk {}", p.disk_number) };
+            list = list.push(
+                text(format!(
+                    "{n}.  Delete partition {}{on_disk} ({}, {}) and give the space back.",
+                    p.partition_number,
+                    p.label,
+                    format_bytes(p.size_bytes)
+                ))
+                .size(14),
+            );
+            n += 1;
+        }
+        if slot.partition.is_none() {
+            list = list.push(text(format!("      (the partition of \"{}\" no longer exists)", slot.name)).size(13).color(theme::muted()));
         }
     }
     list.into()

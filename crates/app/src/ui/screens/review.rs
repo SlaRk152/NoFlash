@@ -67,6 +67,9 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
             bytes: slot.partition_bytes,
             color: theme::good(),
         });
+        if let Some(data) = &slot.data {
+            after_segments.push(Segment { label: format!("{} (new, NTFS)", data.label), bytes: data.bytes, color: theme::good() });
+        }
     }
     let after = widgets::partition_bar("After", &after_segments);
 
@@ -108,6 +111,14 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
                 slot.label
             ));
             changes.push(format!("Copy the contents of {iso_name} onto that partition."));
+        }
+        if let Some(data) = &slot.data {
+            changes.push(format!(
+                "Also create an NTFS partition of {} named {} {place}, next to {}, for files larger than FAT32 allows (4 GiB or more) in {iso_name}. The boot files stay on the FAT32 partition.",
+                format_bytes(data.bytes),
+                data.label,
+                slot.label
+            ));
         }
     }
     if plan.suspend_bitlocker {

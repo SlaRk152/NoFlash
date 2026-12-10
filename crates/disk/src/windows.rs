@@ -6,7 +6,9 @@
 
 use std::path::PathBuf;
 
-use noflash_core::disk::{DiskManager, InstallPlan, IsoSlot, PartitionStyle, PreparedPartition, VolumeInfo, MAX_SLOTS};
+use noflash_core::disk::{
+    DataPlan, DiskManager, InstallPlan, IsoSlot, PartitionStyle, PreparedPartition, VolumeInfo, DATA_LABEL_PREFIX, MAX_SLOTS,
+};
 use noflash_core::iso::IsoImage;
 use noflash_core::progress::{CancelToken, ProgressEvent, ProgressSink, Stage};
 use noflash_core::{Error, ExecutionMode, Result};
@@ -105,6 +107,65 @@ impl WindowsDiskManager {
     pub(crate) fn query(&self) -> Result<SystemVolume> {
         parse_system_volume(&Kv(ps::parse_kv(&ps::run(QUERY)?)))
     }
+
+    /// Creates the FAT32 or the NTFS partition of `plan.slots[slot]`.
+    fn prepare_part(
+        &self,
+        plan: &InstallPlan,
+        slot: usize,
+        part: Part,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<PreparedPartition> {
+        let sys = self.query()?;
+        let this = plan.slots.get(slot).ok_or_else(|| Error::Disk("no such image slot".into()))?;
+        if sys.style != PartitionStyle::Gpt {
+            return Err(Error::Unsupported("only GPT disks are supported".into()));
+        }
+        let (size, label) = part.of(this)?;
+        // Re-check against the current state: free space may have changed since the plan.
+        // In a real run the earlier partitions are already taken from the volume, so only this
+        // one is checked; a dry run has shrunk nothing and checks this and all later ones together.
+        let (fat, data) = still_needed(plan, slot, part);
+        sizing::check_room_split(&sys.info, &fat, &data)?;
+        let letter = sys.info.drive_letter.unwrap_or('C');
+        let fs = part.file_system();
+
+        if plan.mode == ExecutionMode::DryRun {
+            step(progress, Stage::ShrinkingVolume, format!("Dry run: would shrink {letter}: by {} MiB", size / MIB));
+            cancel.check()?;
+            step(progress, Stage::CreatingPartition, format!("Dry run: would create a {} MiB partition", size / MIB));
+            cancel.check()?;
+            step(progress, Stage::Formatting, format!("Dry run: would format it as {fs} \"{label}\""));
+            return Ok(dry_run_part(&sys, plan, slot, part));
+        }
+
+        if !is_elevated() {
+            return Err(Error::NotElevated);
+        }
+        real::prepare(&sys, size, label, part, progress, cancel)
+    }
+}
+
+/// FAT32 and NTFS sizes that must still fit on the system volume when `part` of `slot` is
+/// about to be created (see `prepare_part`).
+pub(crate) fn still_needed(plan: &InstallPlan, slot: usize, part: Part) -> (Vec<u64>, Vec<u64>) {
+    let this = &plan.slots[slot];
+    let data_of = |s: &IsoSlot| s.data.as_ref().map(|d| d.bytes);
+    match (plan.mode, part) {
+        (ExecutionMode::Real, Part::Fat32) => (vec![this.partition_bytes], vec![]),
+        (ExecutionMode::Real, Part::Data) => (vec![], data_of(this).into_iter().collect()),
+        (ExecutionMode::DryRun, _) => {
+            let later = &plan.slots[slot + 1..];
+            let mut fat: Vec<u64> = later.iter().map(|s| s.partition_bytes).collect();
+            let mut data: Vec<u64> = later.iter().filter_map(data_of).collect();
+            if part == Part::Fat32 {
+                fat.push(this.partition_bytes);
+            }
+            data.extend(data_of(this));
+            (fat, data)
+        }
+    }
 }
 
 /// Checks that need no disk access. Shared by `plan` and the tests.
@@ -124,13 +185,22 @@ pub(crate) fn build_plan(sys: &SystemVolume, isos: &[IsoImage], mode: ExecutionM
         }
     }
     let sizes: Vec<u64> = isos.iter().map(|i| sizing::partition_size(i.payload_bytes())).collect();
-    sizing::check_room_all(&sys.info, &sizes)?;
+    let data = assign_data_plans(isos);
+    let data_sizes: Vec<u64> = data.iter().flatten().map(|d| d.bytes).collect();
+    sizing::check_room_split(&sys.info, &sizes, &data_sizes)?;
     let labels = assign_labels(isos);
     let slots = isos
         .iter()
         .zip(sizes)
         .zip(labels)
-        .map(|((iso, partition_bytes), label)| IsoSlot { name: slot_name(iso), iso: iso.clone(), partition_bytes, label })
+        .zip(data)
+        .map(|(((iso, partition_bytes), label), data)| IsoSlot {
+            name: slot_name(iso),
+            iso: iso.clone(),
+            partition_bytes,
+            label,
+            data,
+        })
         .collect();
     Ok(InstallPlan {
         slots,
@@ -186,6 +256,20 @@ pub(crate) fn assign_labels(isos: &[IsoImage]) -> Vec<String> {
     labels
 }
 
+/// The NTFS data partition of every image that needs one (files of 4 GiB or more): labelled
+/// "NOFLASH-DATA", "NOFLASH-DATA2"... in order, so labels are unique within the install.
+pub(crate) fn assign_data_plans(isos: &[IsoImage]) -> Vec<Option<DataPlan>> {
+    let mut n = 0;
+    isos.iter()
+        .map(|iso| {
+            let bytes = sizing::data_partition_size(iso.data_bytes()?);
+            n += 1;
+            let label = if n == 1 { DATA_LABEL_PREFIX.to_owned() } else { format!("{DATA_LABEL_PREFIX}{n}") };
+            Some(DataPlan { bytes, label })
+        })
+        .collect()
+}
+
 /// A short name for the boot menu: the file name without ".iso", else the label.
 pub(crate) fn slot_name(iso: &IsoImage) -> String {
     let stem = iso.path.file_stem().map(|s| s.to_string_lossy().trim().to_owned()).filter(|s| !s.is_empty());
@@ -195,19 +279,68 @@ pub(crate) fn slot_name(iso: &IsoImage) -> String {
 
 /// The partition a dry run pretends to create for `slot`: after the shrunk volume,
 /// below the partitions of the slots before it (as the real run creates them).
+#[cfg(test)]
 pub(crate) fn dry_run_partition(sys: &SystemVolume, plan: &InstallPlan, slot: usize) -> PreparedPartition {
-    let size = plan.slots[slot].partition_bytes;
-    let used: u64 = plan.slots[..=slot].iter().map(|s| s.partition_bytes).sum();
+    dry_run_part(sys, plan, slot, Part::Fat32)
+}
+
+/// The data partition a dry run pretends to create for `slot`: right below its FAT32 partition.
+#[cfg(test)]
+pub(crate) fn dry_run_data_partition(sys: &SystemVolume, plan: &InstallPlan, slot: usize) -> PreparedPartition {
+    dry_run_part(sys, plan, slot, Part::Data)
+}
+
+fn dry_run_part(sys: &SystemVolume, plan: &InstallPlan, slot: usize, part: Part) -> PreparedPartition {
+    let this = &plan.slots[slot];
+    let before: u64 = plan.slots[..slot].iter().map(IsoSlot::total_bytes).sum();
+    let numbers_before: u32 = plan.slots[..slot].iter().map(|s| 1 + u32::from(s.data.is_some())).sum();
+    let (size, label, used, number) = match part {
+        Part::Fat32 => (this.partition_bytes, this.label.clone(), before + this.partition_bytes, numbers_before),
+        Part::Data => {
+            let d = this.data.as_ref().expect("a slot with a data partition");
+            (d.bytes, d.label.clone(), before + this.total_bytes(), numbers_before + 1)
+        }
+    };
     PreparedPartition {
         disk_number: sys.info.disk_number,
-        partition_number: sys.info.partition_number + 1 + slot as u32,
+        partition_number: sys.info.partition_number + 1 + number,
         mount_path: PathBuf::from(r"\\?\NoFlash-dry-run\"),
         partition_guid: Some("{00000000-0000-0000-0000-000000000000}".into()),
-        label: plan.slots[slot].label.clone(),
+        label,
         offset_bytes: (sys.offset_bytes + sys.info.size_bytes - used) / MIB * MIB,
         size_bytes: size,
         sector_size: sys.sector_size,
         mode: ExecutionMode::DryRun,
+    }
+}
+
+/// Which of the two partitions of a slot is meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// The FAT32 partition the firmware boots from.
+    Fat32,
+    /// The NTFS partition for files of 4 GiB or more.
+    Data,
+}
+
+impl Part {
+    fn file_system(self) -> &'static str {
+        match self {
+            Part::Fat32 => "FAT32",
+            Part::Data => "NTFS",
+        }
+    }
+
+    /// Size and label of this partition of `slot`.
+    fn of(self, slot: &IsoSlot) -> Result<(u64, &str)> {
+        match self {
+            Part::Fat32 => Ok((slot.partition_bytes, slot.label.as_str())),
+            Part::Data => slot
+                .data
+                .as_ref()
+                .map(|d| (d.bytes, d.label.as_str()))
+                .ok_or_else(|| Error::Disk("this image has no data partition".into())),
+        }
     }
 }
 
@@ -231,35 +364,17 @@ impl DiskManager for WindowsDiskManager {
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<PreparedPartition> {
-        let sys = self.query()?;
-        let this = plan.slots.get(slot).ok_or_else(|| Error::Disk("no such image slot".into()))?;
-        if sys.style != PartitionStyle::Gpt {
-            return Err(Error::Unsupported("only GPT disks are supported".into()));
-        }
-        // Re-check against the current state: free space may have changed since the plan.
-        // In a real run the earlier slots are already taken from the volume, so only this
-        // slot is checked; a dry run has shrunk nothing and checks this and the later slots together.
-        let still_needed: Vec<u64> = match plan.mode {
-            ExecutionMode::Real => vec![this.partition_bytes],
-            ExecutionMode::DryRun => plan.slots[slot..].iter().map(|s| s.partition_bytes).collect(),
-        };
-        sizing::check_room_all(&sys.info, &still_needed)?;
-        let size = this.partition_bytes;
-        let letter = sys.info.drive_letter.unwrap_or('C');
+        self.prepare_part(plan, slot, Part::Fat32, progress, cancel)
+    }
 
-        if plan.mode == ExecutionMode::DryRun {
-            step(progress, Stage::ShrinkingVolume, format!("Dry run: would shrink {letter}: by {} MiB", size / MIB));
-            cancel.check()?;
-            step(progress, Stage::CreatingPartition, format!("Dry run: would create a {} MiB partition", size / MIB));
-            cancel.check()?;
-            step(progress, Stage::Formatting, format!("Dry run: would format it as FAT32 \"{}\"", this.label));
-            return Ok(dry_run_partition(&sys, plan, slot));
-        }
-
-        if !is_elevated() {
-            return Err(Error::NotElevated);
-        }
-        real::prepare(&sys, plan, slot, progress, cancel)
+    fn prepare_data(
+        &self,
+        plan: &InstallPlan,
+        slot: usize,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<PreparedPartition> {
+        self.prepare_part(plan, slot, Part::Data, progress, cancel)
     }
 
     fn suspend_bitlocker_once(&self, mode: ExecutionMode) -> Result<()> {
@@ -297,14 +412,42 @@ impl DiskManager for WindowsDiskManager {
         ))?;
         Ok(parse_found_partition(&Kv(ps::parse_kv(&out))))
     }
+
+    /// The NTFS data partition of a slot lies right below its FAT32 partition: it ends where
+    /// `fat` begins (a gap under 16 MiB is tolerated) and carries a "NOFLASH-DATA" label.
+    fn find_data_partition(&self, fat: &PreparedPartition) -> Result<Option<PreparedPartition>> {
+        let (disk, start) = (fat.disk_number, fat.offset_bytes);
+        let out = ps::run(&format!(
+            "$p = Get-Partition -DiskNumber {disk} | Where-Object {{ $_.Offset -lt {start} -and ({start} - ($_.Offset + $_.Size)) -ge 0 -and ({start} - ($_.Offset + $_.Size)) -lt {GAP_TOLERANCE} }} | Select-Object -First 1\n\
+             if ($p) {{\n\
+               $d = Get-Disk -Number $p.DiskNumber\n\
+               $v = try {{ $p | Get-Volume }} catch {{ $null }}\n\
+               \"type=$($p.GptType)\"\n\"fs=$($v.FileSystem)\"\n\"found=1\"\n\"disk=$($p.DiskNumber)\"\n\"partition=$($p.PartitionNumber)\"\n\"offset=$($p.Offset)\"\n\"size=$($p.Size)\"\n\
+               \"guid=$($p.Guid)\"\n\"letter=$($p.DriveLetter)\"\n\"label=$($v.FileSystemLabel)\"\n\"sector=$($d.LogicalSectorSize)\"\n\
+             }}"
+        ))?;
+        Ok(parse_found_data_partition(&Kv(ps::parse_kv(&out))))
+    }
 }
+
+/// Gap allowed between the end of a data partition and the start of its FAT32 partition.
+const GAP_TOLERANCE: u64 = 16 * MIB;
 
 /// Reads the output of the lookup script. `None` when the partition was not found.
 pub(crate) fn parse_found_partition(kv: &Kv) -> Option<PreparedPartition> {
+    parse_found_with(kv, "FAT32")
+}
+
+/// Like [`parse_found_partition`] for the NTFS data partition: its label must be NoFlash's.
+pub(crate) fn parse_found_data_partition(kv: &Kv) -> Option<PreparedPartition> {
+    parse_found_with(kv, "NTFS").filter(|p| p.label.starts_with(DATA_LABEL_PREFIX))
+}
+
+fn parse_found_with(kv: &Kv, filesystem: &str) -> Option<PreparedPartition> {
     kv.str("found")?;
-    // Only a basic data partition with FAT32 looks like NoFlash's (not the ESP, recovery or system).
+    // Only a basic data partition with the right file system looks like NoFlash's (not the ESP, recovery or system).
     let basic = kv.str("type").is_some_and(|t| t.trim_matches(['{', '}']).eq_ignore_ascii_case(BASIC_DATA.trim_matches(['{', '}'])));
-    if !basic || !kv.str("fs").is_some_and(|f| f.eq_ignore_ascii_case("FAT32")) {
+    if !basic || !kv.str("fs").is_some_and(|f| f.eq_ignore_ascii_case(filesystem)) {
         return None;
     }
     Some(PreparedPartition {
@@ -326,15 +469,15 @@ mod real {
 
     pub fn prepare(
         sys: &SystemVolume,
-        plan: &InstallPlan,
-        slot: usize,
+        size: u64,
+        label: &str,
+        part_kind: Part,
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<PreparedPartition> {
-        // `sys` was queried just now, so after an earlier slot the volume already ends
-        // where that slot's partition begins, and this partition goes right below it.
-        let this = &plan.slots[slot];
-        let size = this.partition_bytes;
+        // `sys` was queried just now, so after an earlier partition the volume already ends
+        // where that partition begins, and this one goes right below it.
+        let fs = part_kind.file_system();
         let disk = sys.info.disk_number;
         let part = sys.info.partition_number;
         let new_size = sys.info.size_bytes - size;
@@ -349,15 +492,15 @@ mod real {
         let created = (|| -> Result<PreparedPartition> {
             cancel.check()?;
             step(progress, Stage::CreatingPartition, "Creating the NoFlash partition".into());
-            let label = ps::quote(&this.label);
+            let quoted = ps::quote(label);
             let out = ps::run(&format!(
                 "$p = New-Partition -DiskNumber {disk} -Offset {offset} -Size {size} -GptType '{BASIC_DATA}' -AssignDriveLetter\n\
                  \"partition=$($p.PartitionNumber)\"\n\
-                 Format-Volume -Partition $p -FileSystem FAT32 -NewFileSystemLabel {label} -Confirm:$false | Out-Null\n\
+                 Format-Volume -Partition $p -FileSystem {fs} -NewFileSystemLabel {quoted} -Confirm:$false | Out-Null\n\
                  $p = Get-Partition -DiskNumber {disk} -PartitionNumber $p.PartitionNumber\n\
                  \"offset=$($p.Offset)\"\n\"size=$($p.Size)\"\n\"guid=$($p.Guid)\"\n\"letter=$($p.DriveLetter)\""
             ));
-            step(progress, Stage::Formatting, "Formatted as FAT32".into());
+            step(progress, Stage::Formatting, format!("Formatted as {fs}"));
             let kv = Kv(ps::parse_kv(&out.map_err(|e| {
                 // The partition may exist without a file system; remove it by offset.
                 let _ = ps::run(&format!(
@@ -371,7 +514,7 @@ mod real {
                 partition_number: kv.num("partition")?,
                 mount_path: PathBuf::from(format!("{letter}:\\")),
                 partition_guid: kv.str("guid").map(str::to_owned),
-                label: this.label.clone(),
+                label: label.to_owned(),
                 offset_bytes: kv.num("offset")?,
                 size_bytes: kv.num("size")?,
                 sector_size: sys.sector_size,
@@ -589,6 +732,115 @@ mod tests {
             assert_eq!(seen.len(), got.len());
             assert!(got.iter().all(|s| s.len() <= 11));
         }
+    }
+
+    fn split(label: &str, size: u64, data: u64) -> IsoImage {
+        use noflash_core::iso::{BootMethod, LiveFlavor};
+        IsoImage {
+            size_bytes: size,
+            largest_file_bytes: 900 * MIB,
+            boot_method: BootMethod::SplitLive { flavor: LiveFlavor::Dracut, data_bytes: data },
+            ..labelled(&format!("{label}.iso"), Some(label))
+        }
+    }
+
+    #[test]
+    fn split_image_gets_an_ntfs_data_partition_sized_to_its_big_files() {
+        let gpt = parse_system_volume(&kv("GPT", "2")).unwrap();
+        let nobara = split("Nobara-44", 8 * GIB + 300 * MIB, 7 * GIB + 600 * MIB);
+        let p = build_plan(&gpt, &[nobara.clone()], ExecutionMode::DryRun).unwrap();
+        let slot = &p.slots[0];
+        // FAT32 holds what stays (image minus the big file); NTFS holds the big file plus 64 MiB and 1%.
+        assert_eq!(slot.partition_bytes, sizing::partition_size(GIB - 300 * MIB));
+        let data = slot.data.as_ref().unwrap();
+        assert_eq!(data.label, "NOFLASH-DATA");
+        assert_eq!(data.bytes, sizing::data_partition_size(7 * GIB + 600 * MIB));
+        assert!(data.bytes > 7 * GIB + 600 * MIB + 64 * MIB && data.bytes % MIB == 0);
+        assert_eq!(slot.total_bytes(), slot.partition_bytes + data.bytes);
+        assert_eq!(p.total_bytes(), slot.total_bytes());
+        // The FAT32 label rules are unchanged.
+        assert_eq!(slot.label, "NOFLASH");
+        // An ordinary image has none.
+        assert!(build_plan(&gpt, &[iso()], ExecutionMode::DryRun).unwrap().slots[0].data.is_none());
+    }
+
+    #[test]
+    fn data_labels_are_unique_and_only_split_images_count() {
+        let gpt = parse_system_volume(&kv("GPT", "2")).unwrap();
+        let isos = [split("A", 5 * GIB, 4 * GIB), iso(), split("B", 6 * GIB, 5 * GIB)];
+        let p = build_plan(&gpt, &isos, ExecutionMode::DryRun).unwrap();
+        let labels: Vec<_> = p.slots.iter().map(|s| s.data.as_ref().map(|d| d.label.as_str())).collect();
+        assert_eq!(labels, [Some("NOFLASH-DATA"), None, Some("NOFLASH-DATA2")]);
+        assert!(labels.iter().flatten().all(|l| l.len() <= 32 && l.starts_with(DATA_LABEL_PREFIX)));
+    }
+
+    #[test]
+    fn room_check_counts_the_data_partition() {
+        let mut tight = parse_system_volume(&kv("GPT", "2")).unwrap();
+        let img = split("Nobara-44", 8 * GIB, 7 * GIB);
+        let fat = sizing::partition_size(GIB);
+        let total = fat + sizing::data_partition_size(7 * GIB);
+        // Room for the FAT32 partition and the reserve, but not for both partitions.
+        tight.info.free_bytes = fat + sizing::KEEP_FREE + GIB;
+        assert!(matches!(build_plan(&tight, &[img.clone()], ExecutionMode::DryRun), Err(Error::InsufficientSpace { .. })));
+        tight.info.free_bytes = total + sizing::KEEP_FREE;
+        assert!(build_plan(&tight, &[img.clone()], ExecutionMode::DryRun).is_ok());
+        // The NTFS partition is not held to the 32 GiB limit of FAT32.
+        let huge = split("Big", 50 * GIB, 45 * GIB);
+        tight.info.free_bytes = 500 * GIB;
+        assert!(build_plan(&tight, &[huge], ExecutionMode::DryRun).is_ok());
+    }
+
+    #[test]
+    fn split_slots_stack_data_below_fat32_and_each_slot_below_the_one_before() {
+        let sys = parse_system_volume(&kv("GPT", "2")).unwrap();
+        let plan = build_plan(&sys, &[split("Nobara-44", 8 * GIB, 7 * GIB), iso(), split("K", 6 * GIB, 5 * GIB)], ExecutionMode::DryRun).unwrap();
+        let (f0, d0) = (dry_run_partition(&sys, &plan, 0), dry_run_data_partition(&sys, &plan, 0));
+        let f1 = dry_run_partition(&sys, &plan, 1);
+        let (f2, d2) = (dry_run_partition(&sys, &plan, 2), dry_run_data_partition(&sys, &plan, 2));
+        assert_eq!(d0.label, "NOFLASH-DATA");
+        assert_eq!(d2.label, "NOFLASH-DATA2");
+        assert_eq!(d0.offset_bytes + d0.size_bytes, f0.offset_bytes);
+        assert_eq!(f1.offset_bytes + f1.size_bytes, d0.offset_bytes);
+        assert_eq!(f2.offset_bytes + f2.size_bytes, f1.offset_bytes);
+        assert_eq!(d2.offset_bytes + d2.size_bytes, f2.offset_bytes);
+        let mut numbers = [f0.partition_number, d0.partition_number, f1.partition_number, f2.partition_number, d2.partition_number];
+        numbers.sort_unstable();
+        assert!(numbers.windows(2).all(|w| w[0] < w[1]));
+        assert!([&f0, &d0, &f1, &f2, &d2].iter().all(|p| p.mode == ExecutionMode::DryRun && p.offset_bytes % MIB == 0));
+        // Everything together is what C: gives up.
+        assert_eq!(d2.offset_bytes, (sys.offset_bytes + sys.info.size_bytes - plan.total_bytes()) / MIB * MIB);
+    }
+
+    #[test]
+    fn still_needed_lists_what_is_left_to_create() {
+        let sys = parse_system_volume(&kv("GPT", "2")).unwrap();
+        let mut plan = build_plan(&sys, &[split("A", 8 * GIB, 7 * GIB), iso()], ExecutionMode::DryRun).unwrap();
+        let (fat0, data0, fat1) = (plan.slots[0].partition_bytes, plan.slots[0].data.as_ref().unwrap().bytes, plan.slots[1].partition_bytes);
+        // Dry run: nothing is shrunk, so everything from this partition on is still needed.
+        assert_eq!(still_needed(&plan, 0, Part::Fat32), (vec![fat1, fat0], vec![data0]));
+        assert_eq!(still_needed(&plan, 0, Part::Data), (vec![fat1], vec![data0]));
+        // Real run: earlier partitions are already taken, so only this one counts.
+        plan.mode = ExecutionMode::Real;
+        assert_eq!(still_needed(&plan, 0, Part::Fat32), (vec![fat0], vec![]));
+        assert_eq!(still_needed(&plan, 0, Part::Data), (vec![], vec![data0]));
+    }
+
+    #[test]
+    fn finds_only_ntfs_partitions_with_a_noflash_data_label() {
+        let found = |fs: &str, label: &str| {
+            Kv(ps::parse_kv(&format!(
+                "found=1\ntype={{EBD0A0A2-B9E5-4433-87C0-68B6B72699C7}}\nfs={fs}\ndisk=0\npartition=6\noffset=1048576\nsize=2097152\nguid={{AAAA}}\nletter=F\nlabel={label}\nsector=512\n"
+            )))
+        };
+        let p = parse_found_data_partition(&found("NTFS", "NOFLASH-DATA2")).unwrap();
+        assert_eq!((p.partition_number, p.label.as_str(), p.mount_path.clone()), (6, "NOFLASH-DATA2", PathBuf::from("F:\\")));
+        // The system volume (NTFS, another label) and a FAT32 partition are not data partitions.
+        assert!(parse_found_data_partition(&found("NTFS", "")).is_none());
+        assert!(parse_found_data_partition(&found("NTFS", "Windows")).is_none());
+        assert!(parse_found_data_partition(&found("FAT32", "NOFLASH-DATA")).is_none());
+        // And a data partition is not mistaken for a FAT32 slot partition.
+        assert!(parse_found_partition(&found("NTFS", "NOFLASH-DATA")).is_none());
     }
 
     #[test]

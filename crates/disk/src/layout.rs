@@ -586,6 +586,11 @@ pub fn build_plan(p: &Probe, isos: &[IsoImage], mode: ExecutionMode) -> Result<I
         if iso.largest_file_bytes > FAT32_MAX_FILE {
             return Err(Error::Unsupported(sizing::too_big_for_fat32(iso.largest_file_bytes)));
         }
+        if iso.data_bytes().is_some() {
+            return Err(Error::Unsupported(
+                "the image holds a file of 4 GiB or more, which needs a second NTFS partition next to the FAT32 one. NoFlash can create that only on Windows for now".into(),
+            ));
+        }
     }
     let sizes: Vec<u64> = isos.iter().map(|i| sizing::partition_size(i.payload_bytes())).collect();
     let (_, info) = decide(p, &sizes)?;
@@ -594,7 +599,13 @@ pub fn build_plan(p: &Probe, isos: &[IsoImage], mode: ExecutionMode) -> Result<I
         .iter()
         .zip(sizes)
         .zip(labels)
-        .map(|((iso, partition_bytes), label)| IsoSlot { name: slot_name(iso), iso: iso.clone(), partition_bytes, label })
+        .map(|((iso, partition_bytes), label)| IsoSlot {
+            name: slot_name(iso),
+            iso: iso.clone(),
+            partition_bytes,
+            label,
+            data: None,
+        })
         .collect();
     Ok(InstallPlan {
         slots,
@@ -1177,6 +1188,13 @@ mod tests {
         let mut big = iso(GIB, "X");
         big.largest_file_bytes = 5 * GIB;
         assert!(build_plan(&p, &[big], ExecutionMode::DryRun).is_err());
+        // An image that needs the NTFS data partition: Linux cannot create it yet, and says so.
+        let mut split = iso(GIB, "X");
+        split.boot_method = noflash_core::iso::BootMethod::SplitLive { flavor: noflash_core::iso::LiveFlavor::Casper, data_bytes: 5 * GIB };
+        match build_plan(&p, &[split], ExecutionMode::DryRun) {
+            Err(Error::Unsupported(m)) => assert!(m.contains("only on Windows"), "{m}"),
+            other => panic!("{other:?}"),
+        }
         let mut dos = probe("btrfs", Some(1), SFDISK);
         dos.layout.label = Some("dos".into());
         assert!(matches!(build_plan(&dos, &[iso(GIB, "X")], ExecutionMode::DryRun), Err(Error::Unsupported(_))));
