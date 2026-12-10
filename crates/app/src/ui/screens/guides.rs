@@ -148,7 +148,7 @@ fn what_body<'a>() -> Element<'a, Message> {
                 "Shrinks C: a little to make room.",
                 "Uses unallocated space on the disk, or shrinks a btrfs root filesystem a little, to make room.",
             ),
-            "Creates a small FAT32 partition named NOFLASH and copies the installer onto it. Images with a file of 4 GiB or more (Kubuntu, Nobara) also get a second NTFS partition named NOFLASH-DATA for those files, because FAT32 cannot hold them (Windows only for now).",
+            "Creates a small FAT32 partition named NOFLASH and copies the installer onto it. Images with a file of 4 GiB or more (Kubuntu, Nobara) also get a second NTFS partition named NOFLASH-DATA for those files, because FAT32 cannot hold them.",
             "Adds a one-time UEFI boot entry for the next restart only.",
         ]),
         para(platform::pick(

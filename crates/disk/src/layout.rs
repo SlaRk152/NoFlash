@@ -10,17 +10,21 @@ use serde_json::Value;
 
 use std::path::PathBuf;
 
-use noflash_core::disk::{InstallPlan, IsoSlot, PartitionStyle, PreparedPartition, VolumeInfo, MAX_SLOTS};
+use noflash_core::disk::{DataPlan, InstallPlan, IsoSlot, PartitionStyle, PreparedPartition, VolumeInfo, MAX_SLOTS};
 use noflash_core::iso::IsoImage;
 use noflash_core::{Error, ExecutionMode, Result};
 
 use crate::sizing::{self, FAT32_MAX_FILE, FAT32_MAX_VOLUME, GIB, MIB};
-use crate::windows::{assign_labels, slot_name};
+use crate::windows::{assign_data_plans, assign_labels, slot_name};
 
 /// GPT name of a partition made from unallocated space.
 pub const NAME_FREE: &str = "NoFlash";
 /// GPT name of a partition made by shrinking the root partition. Removing it grows root back.
 pub const NAME_ROOT: &str = "NoFlash+root";
+/// GPT name of the NTFS data partition made from unallocated space.
+pub const NAME_DATA_FREE: &str = "NoFlash-data";
+/// GPT name of the NTFS data partition made by shrinking the root partition.
+pub const NAME_DATA_ROOT: &str = "NoFlash-data+root";
 /// GPT type "Microsoft basic data".
 pub const BASIC_DATA_GUID: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
 /// Kept free on top of what btrfs reports as used, so relocating chunks cannot run out of room.
@@ -518,6 +522,14 @@ impl Source {
             Source::ShrinkRoot => NAME_ROOT,
         }
     }
+
+    /// GPT name of the NTFS data partition made this way.
+    pub fn data_partition_name(&self) -> &'static str {
+        match self {
+            Source::Unallocated(_) => NAME_DATA_FREE,
+            Source::ShrinkRoot => NAME_DATA_ROOT,
+        }
+    }
 }
 
 /// Convention for `VolumeInfo::max_shrink_bytes` in an `InstallPlan` on Linux:
@@ -528,21 +540,23 @@ pub fn plan_shrinks_root(v: &VolumeInfo) -> bool {
 
 /// Decides where the partitions of `sizes` come from, or says why that is impossible.
 /// Returns the source and the `VolumeInfo` for the plan.
-pub fn decide(p: &Probe, sizes: &[u64]) -> Result<(Source, VolumeInfo)> {
+/// `fat` are the sizes of the FAT32 partitions, `data` those of the NTFS data partitions
+/// (no 32 GiB limit); everything has to come from one source.
+pub fn decide(p: &Probe, fat: &[u64], data: &[u64]) -> Result<(Source, VolumeInfo)> {
     if p.layout.label.as_deref() != Some("gpt") {
         return Err(Error::Unsupported("only GPT disks are supported".into()));
     }
-    if sizes.iter().any(|&s| s > FAT32_MAX_VOLUME) {
+    if fat.iter().any(|&s| s > FAT32_MAX_VOLUME) {
         return Err(Error::Unsupported("the image is too large for a FAT32 partition (over 32 GiB)".into()));
     }
-    let need = sizing::total_size(sizes);
+    let need = sizing::total_size(fat) + sizing::total_size(data);
     if let Some(region) = pick_region(&p.layout, need) {
         return Ok((Source::Unallocated(region), p.volume_info(Some(0))));
     }
     let blockers = p.shrink_blockers();
     if blockers.is_empty() {
         let info = p.volume_info(p.shrinkable());
-        sizing::check_room_all(&info, sizes)?;
+        sizing::check_room_split(&info, fat, data)?;
         return Ok((Source::ShrinkRoot, info));
     }
     let fs = if p.mount.fstype.is_empty() { "root".to_owned() } else { p.mount.fstype.clone() };
@@ -586,25 +600,23 @@ pub fn build_plan(p: &Probe, isos: &[IsoImage], mode: ExecutionMode) -> Result<I
         if iso.largest_file_bytes > FAT32_MAX_FILE {
             return Err(Error::Unsupported(sizing::too_big_for_fat32(iso.largest_file_bytes)));
         }
-        if iso.data_bytes().is_some() {
-            return Err(Error::Unsupported(
-                "the image holds a file of 4 GiB or more, which needs a second NTFS partition next to the FAT32 one. NoFlash can create that only on Windows for now".into(),
-            ));
-        }
     }
     let sizes: Vec<u64> = isos.iter().map(|i| sizing::partition_size(i.payload_bytes())).collect();
-    let (_, info) = decide(p, &sizes)?;
+    let data = assign_data_plans(isos);
+    let data_sizes: Vec<u64> = data.iter().flatten().map(|d| d.bytes).collect();
+    let (_, info) = decide(p, &sizes, &data_sizes)?;
     let labels = assign_labels(isos);
     let slots = isos
         .iter()
         .zip(sizes)
         .zip(labels)
-        .map(|((iso, partition_bytes), label)| IsoSlot {
+        .zip(data)
+        .map(|(((iso, partition_bytes), label), data)| IsoSlot {
             name: slot_name(iso),
             iso: iso.clone(),
             partition_bytes,
             label,
-            data: None,
+            data,
         })
         .collect();
     Ok(InstallPlan {
@@ -639,21 +651,45 @@ pub fn mount_point(label: &str) -> PathBuf {
     PathBuf::from("/run/noflash").join(safe)
 }
 
-/// The partition a dry run pretends to create for `slot`.
+/// Sizes of the FAT32 and the NTFS partitions of the slots in `plan`.
+pub fn plan_sizes(slots: &[IsoSlot]) -> (Vec<u64>, Vec<u64>) {
+    (slots.iter().map(|s| s.partition_bytes).collect(), slots.iter().filter_map(|s| s.data.as_ref().map(|d| d.bytes)).collect())
+}
+
+/// The FAT32 partition a dry run pretends to create for `slot`.
 pub fn dry_run_partition(p: &Probe, plan: &InstallPlan, slot: usize) -> Result<PreparedPartition> {
-    let sizes: Vec<u64> = plan.slots.iter().map(|s| s.partition_bytes).collect();
-    let (source, info) = decide(p, &sizes)?;
+    dry_run_part(p, plan, slot, false)
+}
+
+/// The data partition a dry run pretends to create for `slot` (which must have one).
+pub fn dry_run_data_partition(p: &Probe, plan: &InstallPlan, slot: usize) -> Result<PreparedPartition> {
+    dry_run_part(p, plan, slot, true)
+}
+
+fn dry_run_part(p: &Probe, plan: &InstallPlan, slot: usize, data: bool) -> Result<PreparedPartition> {
+    let (fat, ntfs) = plan_sizes(&plan.slots);
+    let (source, info) = decide(p, &fat, &ntfs)?;
     let (root_start, root_end) = p.root_part().map_or((0, 0), |r| (r.start, r.end()));
-    let starts = placements(root_end, root_start, &source, &sizes)?;
+    let spans: Vec<(u64, u64)> = plan.slots.iter().map(|s| (s.partition_bytes, s.data.as_ref().map_or(0, |d| d.bytes))).collect();
+    let starts = placements(root_end, root_start, &source, &spans)?;
+    let this = &plan.slots[slot];
     let next_number = p.layout.parts.iter().map(|x| x.number).max().unwrap_or(0) + 1;
+    let numbers_before: u32 = plan.slots[..slot].iter().map(|s| 1 + u32::from(s.data.is_some())).sum();
+    let (label, size, offset, number) = if data {
+        let d: &DataPlan = this.data.as_ref().ok_or_else(|| Error::Disk("this image has no data partition".into()))?;
+        let at = starts[slot].data.ok_or_else(|| Error::Disk("this image has no data partition".into()))?;
+        (d.label.clone(), d.bytes, at, numbers_before + 1)
+    } else {
+        (this.label.clone(), this.partition_bytes, starts[slot].fat, numbers_before)
+    };
     Ok(PreparedPartition {
         disk_number: info.disk_number,
-        partition_number: next_number + slot as u32,
+        partition_number: next_number + number,
         mount_path: PathBuf::from("/nonexistent/noflash-dry-run"),
         partition_guid: Some("00000000-0000-0000-0000-000000000000".into()),
-        label: plan.slots[slot].label.clone(),
-        offset_bytes: starts[slot],
-        size_bytes: sizes[slot],
+        label,
+        offset_bytes: offset,
+        size_bytes: size,
         sector_size: u32::try_from(p.layout.sector_size).unwrap_or(512),
         mode: ExecutionMode::DryRun,
     })
@@ -661,28 +697,45 @@ pub fn dry_run_partition(p: &Probe, plan: &InstallPlan, slot: usize) -> Result<P
 
 // ---------------------------------------------------------------- placement and sector math
 
-/// Starts of the partitions of `sizes`, in creation order, as a dry run pretends to create them.
-/// Unallocated: one after the other from the start of the region. Root shrink: stacked below
-/// the end of the root partition, each next one right below the previous.
-pub fn placements(root_end: u64, root_start: u64, source: &Source, sizes: &[u64]) -> Result<Vec<u64>> {
+/// Where the partitions of one slot start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    pub fat: u64,
+    /// The NTFS data partition: always ends where the FAT32 partition starts.
+    pub data: Option<u64>,
+}
+
+/// Starts of the partitions of the slots `(fat size, data size or 0)`, in creation order, as a
+/// dry run pretends to create them. Root shrink: stacked below the end of the root partition,
+/// each next one right below the previous (a slot's data partition below its FAT32 one).
+/// Unallocated: one after the other from the start of the region, a slot's data partition
+/// first so that it also ends where its FAT32 partition starts.
+pub fn placements(root_end: u64, root_start: u64, source: &Source, slots: &[(u64, u64)]) -> Result<Vec<Placement>> {
     let mut out = Vec::new();
     match source {
         Source::Unallocated(r) => {
             let mut at = r.start;
-            for &s in sizes {
-                if at + s > r.end {
+            for &(fat, data) in slots {
+                if at + data + fat > r.end {
                     return Err(Error::Disk("the unallocated block is too small".into()));
                 }
-                out.push(at);
-                at += s;
+                out.push(Placement { fat: at + data, data: (data > 0).then_some(at) });
+                at += data + fat;
             }
         }
         Source::ShrinkRoot => {
             let mut end = root_end;
-            for &s in sizes {
-                let start = shrink_start(end, root_start, s)?;
-                out.push(start);
-                end = start;
+            for &(fat, data) in slots {
+                let fat_start = shrink_start(end, root_start, fat)?;
+                end = fat_start;
+                let data_start = if data > 0 {
+                    let d = shrink_start(end, root_start, data)?;
+                    end = d;
+                    Some(d)
+                } else {
+                    None
+                };
+                out.push(Placement { fat: fat_start, data: data_start });
             }
         }
     }
@@ -759,12 +812,42 @@ pub fn grow_target(l: &DiskLayout, root_number: u32, removed: &Part) -> Option<u
 
 /// Whether removing a partition with this GPT name gives space back to root.
 pub fn grows_root_back(name: Option<&str>) -> bool {
-    name == Some(NAME_ROOT)
+    matches!(name, Some(NAME_ROOT) | Some(NAME_DATA_ROOT))
 }
 
-/// Only partitions NoFlash named itself are ever deleted.
+/// Only partitions NoFlash named itself are ever deleted: a FAT32 or a data partition name.
 pub fn is_noflash_name(name: Option<&str>) -> bool {
+    is_fat_name(name) || is_data_name(name)
+}
+
+/// The GPT name of a FAT32 partition of NoFlash.
+pub fn is_fat_name(name: Option<&str>) -> bool {
     matches!(name, Some(NAME_FREE) | Some(NAME_ROOT))
+}
+
+/// The GPT name of an NTFS data partition of NoFlash.
+pub fn is_data_name(name: Option<&str>) -> bool {
+    matches!(name, Some(NAME_DATA_FREE) | Some(NAME_DATA_ROOT))
+}
+
+/// Gap allowed between the end of a data partition and the start of its FAT32 partition.
+const DATA_GAP: u64 = 16 * MIB;
+
+/// Partitions that could be the data partition of the FAT32 partition starting at `fat_start`:
+/// a data name and ending where the FAT32 partition begins (a gap under 16 MiB is tolerated).
+/// The caller still checks file system and label.
+pub fn data_candidates(l: &DiskLayout, fat_start: u64) -> Vec<&Part> {
+    l.parts.iter().filter(|p| is_data_name(p.name.as_deref()) && ends_at(p.end(), fat_start)).collect()
+}
+
+/// Whether a partition ending at `end` lies right below one that starts at `fat_start`.
+pub fn ends_at(end: u64, fat_start: u64) -> bool {
+    end <= fat_start && fat_start - end < DATA_GAP
+}
+
+/// Whether no partition overlaps the bytes `start..end`.
+pub fn range_is_free(l: &DiskLayout, start: u64, end: u64) -> bool {
+    l.parts.iter().all(|p| p.end() <= start || p.start >= end)
 }
 
 /// A number for a disk node, for the places where core wants one:
@@ -990,7 +1073,7 @@ mod tests {
     fn decision_prefers_unallocated_space() {
         let p = probe("btrfs", Some(1), SFDISK);
         // The sample disk has ~400 GB unallocated after root.
-        let (src, info) = decide(&p, &[sizing::partition_size(4 * GIB)]).unwrap();
+        let (src, info) = decide(&p, &[sizing::partition_size(4 * GIB)], &[]).unwrap();
         let Source::Unallocated(r) = src else { panic!("expected unallocated space") };
         assert_eq!(r.start, align_up(ROOT_END));
         assert_eq!(info.max_shrink_bytes, Some(0));
@@ -999,7 +1082,7 @@ mod tests {
         assert_eq!(info.disk_number, 0);
         assert!(info.is_system && !info.bitlocker_on && info.drive_letter.is_none());
         // The slots must fit one block together.
-        assert!(matches!(decide(&p, &[300 * GIB, 300 * GIB]), Err(Error::Unsupported(_)) | Err(Error::InsufficientSpace { .. })));
+        assert!(matches!(decide(&p, &[300 * GIB, 300 * GIB], &[]), Err(Error::Unsupported(_)) | Err(Error::InsufficientSpace { .. })));
     }
 
     fn full_disk_layout() -> String {
@@ -1011,26 +1094,26 @@ mod tests {
     fn decision_shrinks_btrfs_when_disk_is_full() {
         let mut p = probe("btrfs", Some(1), &full_disk_layout());
         p.btrfs = Some(BtrfsUsage { device_size: 107_374_182_400, allocated: 0, used: 20 * GIB });
-        let (src, info) = decide(&p, &[sizing::partition_size(4 * GIB)]).unwrap();
+        let (src, info) = decide(&p, &[sizing::partition_size(4 * GIB)], &[]).unwrap();
         assert_eq!(src, Source::ShrinkRoot);
         assert_eq!(info.max_shrink_bytes, Some(align_down(107_374_182_400 - 22 * GIB)));
         assert!(plan_shrinks_root(&info));
         // Not enough room to shrink.
         p.btrfs = Some(BtrfsUsage { device_size: 107_374_182_400, allocated: 0, used: 100 * GIB });
-        assert!(matches!(decide(&p, &[4 * GIB]), Err(Error::InsufficientSpace { .. })));
+        assert!(matches!(decide(&p, &[4 * GIB], &[]), Err(Error::InsufficientSpace { .. })));
     }
 
     #[test]
     fn decision_refuses_other_filesystems_with_numbers() {
         let p = probe("ext4", None, &full_disk_layout());
-        let Err(Error::Unsupported(msg)) = decide(&p, &[sizing::partition_size(4 * GIB)]) else { panic!("expected refusal") };
+        let Err(Error::Unsupported(msg)) = decide(&p, &[sizing::partition_size(4 * GIB)], &[]) else { panic!("expected refusal") };
         assert!(msg.contains("ext4"), "{msg}");
         assert!(msg.contains("only btrfs"), "{msg}");
         assert!(msg.contains("GiB is needed"), "{msg}");
         // btrfs on several devices is refused too.
         let p = probe("btrfs", Some(2), &full_disk_layout());
         assert!(p.shrink_blockers().iter().any(|w| w.contains("one device")));
-        assert!(decide(&p, &[4 * GIB]).is_err());
+        assert!(decide(&p, &[4 * GIB], &[]).is_err());
     }
 
     #[test]
@@ -1047,24 +1130,53 @@ mod tests {
     #[test]
     fn fat32_size_limit_is_enforced() {
         let p = probe("btrfs", Some(1), SFDISK);
-        assert!(matches!(decide(&p, &[33 * GIB]), Err(Error::Unsupported(_))));
+        assert!(matches!(decide(&p, &[33 * GIB], &[]), Err(Error::Unsupported(_))));
     }
 
     #[test]
     fn stacked_placement_matches_windows_scheme() {
         let root_start = 1_230_848 * 512;
         let sizes = [1000 * MIB, 500 * MIB];
-        let at = placements(ROOT_END, root_start, &Source::ShrinkRoot, &sizes).unwrap();
+        let slots = [(sizes[0], 0), (sizes[1], 0)];
+        let at: Vec<u64> = placements(ROOT_END, root_start, &Source::ShrinkRoot, &slots).unwrap().iter().map(|x| x.fat).collect();
         assert_eq!(at[0] % MIB, 0);
         assert!(at[0] + sizes[0] <= ROOT_END && ROOT_END - (at[0] + sizes[0]) < MIB);
         // The second one ends exactly where the first starts.
         assert_eq!(at[1] + sizes[1], at[0]);
-        assert!(placements(ROOT_END, root_start, &Source::ShrinkRoot, &[ROOT_END]).is_err());
+        assert!(placements(ROOT_END, root_start, &Source::ShrinkRoot, &[(ROOT_END, 0)]).is_err());
         let free = Source::Unallocated(Region { start: 100 * MIB, end: 2000 * MIB });
-        assert_eq!(placements(0, 0, &free, &sizes).unwrap(), vec![100 * MIB, 1100 * MIB]);
-        assert!(placements(0, 0, &free, &[2000 * MIB]).is_err());
+        let starts: Vec<u64> = placements(0, 0, &free, &slots).unwrap().iter().map(|x| x.fat).collect();
+        assert_eq!(starts, vec![100 * MIB, 1100 * MIB]);
+        assert!(placements(0, 0, &free, &[(2000 * MIB, 0)]).is_err());
         assert_eq!(Source::ShrinkRoot.partition_name(), "NoFlash+root");
         assert_eq!(free.partition_name(), "NoFlash");
+        assert_eq!(Source::ShrinkRoot.data_partition_name(), "NoFlash-data+root");
+        assert_eq!(free.data_partition_name(), "NoFlash-data");
+    }
+
+    #[test]
+    fn data_partitions_sit_right_below_their_fat32_partition() {
+        let root_start = 1_230_848 * 512;
+        let slots = [(1000 * MIB, 5000 * MIB), (300 * MIB, 0), (400 * MIB, 6000 * MIB)];
+        // Root shrink: [root][slot2 data][slot2 fat][slot1 fat][slot0 data][slot0 fat]
+        let at = placements(ROOT_END, root_start, &Source::ShrinkRoot, &slots).unwrap();
+        assert_eq!(at[0].data.unwrap() + 5000 * MIB, at[0].fat);
+        assert!(at[0].fat + 1000 * MIB <= ROOT_END && ROOT_END - (at[0].fat + 1000 * MIB) < MIB);
+        assert_eq!(at[1].fat + 300 * MIB, at[0].data.unwrap());
+        assert_eq!(at[1].data, None);
+        assert_eq!(at[2].fat + 400 * MIB, at[1].fat);
+        assert_eq!(at[2].data.unwrap() + 6000 * MIB, at[2].fat);
+        assert!(at.iter().all(|x| x.fat % MIB == 0 && x.data.is_none_or(|d| d % MIB == 0)));
+        // Unallocated: ascending, each data partition in front of its FAT32 partition.
+        let free = Source::Unallocated(Region { start: 100 * MIB, end: 20_000 * MIB });
+        let at = placements(0, 0, &free, &slots).unwrap();
+        assert_eq!(at[0].data, Some(100 * MIB));
+        assert_eq!(at[0].fat, 100 * MIB + 5000 * MIB);
+        assert_eq!(at[1].fat, at[0].fat + 1000 * MIB);
+        assert_eq!(at[2].data.unwrap(), at[1].fat + 300 * MIB);
+        assert_eq!(at[2].data.unwrap() + 6000 * MIB, at[2].fat);
+        let small = Source::Unallocated(Region { start: 100 * MIB, end: 6000 * MIB });
+        assert!(placements(0, 0, &small, &slots).is_err());
     }
 
     #[test]
@@ -1188,16 +1300,137 @@ mod tests {
         let mut big = iso(GIB, "X");
         big.largest_file_bytes = 5 * GIB;
         assert!(build_plan(&p, &[big], ExecutionMode::DryRun).is_err());
-        // An image that needs the NTFS data partition: Linux cannot create it yet, and says so.
-        let mut split = iso(GIB, "X");
-        split.boot_method = noflash_core::iso::BootMethod::SplitLive { flavor: noflash_core::iso::LiveFlavor::Casper, data_bytes: 5 * GIB };
-        match build_plan(&p, &[split], ExecutionMode::DryRun) {
-            Err(Error::Unsupported(m)) => assert!(m.contains("only on Windows"), "{m}"),
-            other => panic!("{other:?}"),
-        }
         let mut dos = probe("btrfs", Some(1), SFDISK);
         dos.layout.label = Some("dos".into());
         assert!(matches!(build_plan(&dos, &[iso(GIB, "X")], ExecutionMode::DryRun), Err(Error::Unsupported(_))));
+    }
+
+    fn split_iso(label: &str, data: u64) -> IsoImage {
+        let mut i = iso(GIB + data, label);
+        i.boot_method = noflash_core::iso::BootMethod::SplitLive { flavor: noflash_core::iso::LiveFlavor::Casper, data_bytes: data };
+        i
+    }
+
+    #[test]
+    fn split_image_gets_a_data_partition_below_its_fat32_one_in_unallocated_space() {
+        let p = probe("btrfs", Some(1), SFDISK);
+        let isos = [split_iso("KUBUNTU", 5 * GIB), iso(GIB, "ARCH"), split_iso("NOBARA", 7 * GIB)];
+        let plan = build_plan(&p, &isos, ExecutionMode::DryRun).unwrap();
+        let data: Vec<_> = plan.slots.iter().map(|s| s.data.as_ref().map(|d| (d.label.as_str(), d.bytes))).collect();
+        assert_eq!(data[0], Some(("NOFLASH-DATA", sizing::data_partition_size(5 * GIB))));
+        assert_eq!(data[1], None);
+        assert_eq!(data[2], Some(("NOFLASH-DATA2", sizing::data_partition_size(7 * GIB))));
+        assert_eq!(plan.slots[0].partition_bytes, sizing::partition_size(GIB));
+        assert!(!plan_shrinks_root(&plan.source_volume));
+
+        let (f0, d0) = (dry_run_partition(&p, &plan, 0).unwrap(), dry_run_data_partition(&p, &plan, 0).unwrap());
+        let f1 = dry_run_partition(&p, &plan, 1).unwrap();
+        let (f2, d2) = (dry_run_partition(&p, &plan, 2).unwrap(), dry_run_data_partition(&p, &plan, 2).unwrap());
+        assert_eq!(d0.offset_bytes + d0.size_bytes, f0.offset_bytes);
+        assert_eq!(f0.offset_bytes + f0.size_bytes, f1.offset_bytes);
+        assert_eq!(d2.offset_bytes, f1.offset_bytes + f1.size_bytes);
+        assert_eq!(d2.offset_bytes + d2.size_bytes, f2.offset_bytes);
+        assert_eq!(d0.offset_bytes, align_up(ROOT_END));
+        assert_eq!((d0.partition_number, f0.partition_number, f1.partition_number, d2.partition_number, f2.partition_number), (4, 3, 5, 7, 6));
+        assert_eq!((d0.label.as_str(), d2.label.as_str()), ("NOFLASH-DATA", "NOFLASH-DATA2"));
+        // A slot without a data partition has no dry-run data partition.
+        assert!(dry_run_data_partition(&p, &plan, 1).is_err());
+    }
+
+    #[test]
+    fn split_image_shrinking_root_takes_both_partitions_and_stacks_data_below() {
+        let mut p = probe("btrfs", Some(1), &full_disk_layout());
+        p.btrfs = Some(BtrfsUsage { device_size: 107_374_182_400, allocated: 0, used: 20 * GIB });
+        let isos = [split_iso("KUBUNTU", 5 * GIB), iso(GIB, "ARCH")];
+        let plan = build_plan(&p, &isos, ExecutionMode::DryRun).unwrap();
+        assert!(plan_shrinks_root(&plan.source_volume));
+        let total = plan.total_bytes();
+        assert_eq!(total, plan.slots[0].partition_bytes + plan.slots[0].data.as_ref().unwrap().bytes + plan.slots[1].partition_bytes);
+        let (f0, d0) = (dry_run_partition(&p, &plan, 0).unwrap(), dry_run_data_partition(&p, &plan, 0).unwrap());
+        let f1 = dry_run_partition(&p, &plan, 1).unwrap();
+        assert!(f0.offset_bytes + f0.size_bytes <= ROOT_END && ROOT_END - (f0.offset_bytes + f0.size_bytes) < MIB);
+        assert_eq!(d0.offset_bytes + d0.size_bytes, f0.offset_bytes);
+        assert_eq!(f1.offset_bytes + f1.size_bytes, d0.offset_bytes);
+        // The shrink must hold both partitions: 78 GiB can be shrunk, a 90 GiB data partition does not fit.
+        let huge = [split_iso("BIG", 90 * GIB)];
+        assert!(matches!(build_plan(&p, &huge, ExecutionMode::DryRun), Err(Error::InsufficientSpace { .. })));
+        // A data partition has no 32 GiB limit, a FAT32 one has.
+        let mut roomy = probe("btrfs", Some(1), SFDISK);
+        roomy.layout.parts.truncate(2);
+        assert!(build_plan(&roomy, &[split_iso("BIG", 40 * GIB)], ExecutionMode::DryRun).is_ok());
+        assert!(build_plan(&roomy, &[iso(40 * GIB, "BIG")], ExecutionMode::DryRun).is_err());
+    }
+
+    #[test]
+    fn data_partition_names_decide_what_remove_does() {
+        assert!(is_noflash_name(Some("NoFlash-data")) && is_noflash_name(Some("NoFlash-data+root")));
+        assert!(is_data_name(Some("NoFlash-data")) && !is_data_name(Some("NoFlash")) && !is_data_name(Some("NoFlash-data2")));
+        assert!(is_fat_name(Some("NoFlash+root")) && !is_fat_name(Some("NoFlash-data")) && !is_fat_name(None));
+        assert!(grows_root_back(Some("NoFlash-data+root")));
+        assert!(!grows_root_back(Some("NoFlash-data")));
+    }
+
+    #[test]
+    fn root_grows_back_over_data_then_fat32_partition_in_remove_order() {
+        // root | data | fat32 (a root shrink); remove_installed deletes lowest offset first.
+        let mut l = parse_sfdisk(SFDISK, 512).unwrap();
+        let root = l.parts[1].clone();
+        let end = root.end() / 512;
+        let mk = |n: u32, start: u64, size: u64, name: &str, uuid: &str| Part {
+            node: format!("/dev/nvme0n1p{n}"),
+            number: n,
+            start: start * 512,
+            size: size * 512,
+            type_guid: Some(BASIC_DATA_GUID.into()),
+            uuid: Some(uuid.into()),
+            name: Some(name.into()),
+            attrs: None,
+        };
+        l.parts[1].size -= 3000 * MIB;
+        let root = l.parts[1].clone();
+        let data_start = root.end() / 512;
+        let data = mk(3, data_start, 2000 * MIB / 512, "NoFlash-data+root", "d");
+        let fat = mk(4, data_start + 2000 * MIB / 512, 1000 * MIB / 512, "NoFlash+root", "f");
+        assert_eq!(fat.end(), end * 512);
+        l.parts.push(data.clone());
+        l.parts.push(fat.clone());
+        // Data first: root can grow over it only, up to the data partition's end ...
+        assert_eq!(grow_target(&l, 2, &data), Some(data.end() - root.start));
+        // ... the FAT32 partition is blocked by the data partition until that is gone.
+        assert_eq!(grow_target(&l, 2, &fat), None);
+        l.parts.retain(|x| x.number != 3);
+        l.parts[1].size = data.end() - root.start;
+        assert_eq!(grow_target(&l, 2, &fat), Some(fat.end() - root.start));
+    }
+
+    #[test]
+    fn data_partition_is_found_by_where_it_ends_and_its_name() {
+        let sfdisk = r#"{"partitiontable": {"label": "gpt", "id": "1", "device": "/dev/vda", "unit": "sectors", "firstlba": 2048, "lastlba": 20000000, "sectorsize": 512,
+          "partitions": [
+            {"node": "/dev/vda1", "start": 2048, "size": 1048576, "type": "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "uuid": "AAAAAAAA-0001-0001-0001-AAAAAAAAAAAA", "name": "EFI System Partition"},
+            {"node": "/dev/vda2", "start": 1050624, "size": 8388608, "type": "0FC63DAF-8483-4772-8E79-3D69D8477DE4", "uuid": "AAAAAAAA-0002-0002-0002-AAAAAAAAAAAA", "name": "root"},
+            {"node": "/dev/vda3", "start": 9439232, "size": 4194304, "type": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "uuid": "AAAAAAAA-0003-0003-0003-AAAAAAAAAAAA", "name": "NoFlash-data+root"},
+            {"node": "/dev/vda4", "start": 13633536, "size": 2097152, "type": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "uuid": "AAAAAAAA-0004-0004-0004-AAAAAAAAAAAA", "name": "NoFlash+root"},
+            {"node": "/dev/vda5", "start": 16000000, "size": 100000, "type": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "uuid": "AAAAAAAA-0005-0005-0005-AAAAAAAAAAAA", "name": "NoFlash-data"},
+            {"node": "/dev/vda6", "start": 17000000, "size": 100000, "type": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "uuid": "AAAAAAAA-0006-0006-0006-AAAAAAAAAAAA", "name": "data"}
+          ]}}"#;
+        let l = parse_sfdisk(sfdisk, 512).unwrap();
+        let fat = &l.parts[3];
+        let found = data_candidates(&l, fat.start);
+        assert_eq!(found.iter().map(|p| p.number).collect::<Vec<_>>(), vec![3]);
+        // A data partition elsewhere (not ending where the FAT32 one begins) is not its data partition,
+        // and neither is one with another name.
+        assert!(data_candidates(&l, 17_000_000 * 512).is_empty());
+        assert!(data_candidates(&l, 18_000_000 * 512).is_empty());
+        // The partition itself becomes a PreparedPartition that ends where the FAT32 one starts.
+        let prepared = prepared_from_part(&l, found[0], "NOFLASH-DATA");
+        assert_eq!(prepared.offset_bytes + prepared.size_bytes, fat.start);
+        assert_eq!(prepared.label, "NOFLASH-DATA");
+        assert_eq!(prepared.mount_path, mount_point("NOFLASH-DATA"));
+        assert!(ends_at(found[0].end(), fat.start) && !ends_at(found[0].end() + 17 * MIB, fat.start));
+        // Free space check used before creating a partition in a gap.
+        assert!(range_is_free(&l, 15_800_000 * 512, 16_000_000 * 512));
+        assert!(!range_is_free(&l, 15_000_000 * 512, 15_900_000 * 512));
     }
 
     #[test]

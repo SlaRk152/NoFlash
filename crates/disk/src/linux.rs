@@ -41,6 +41,7 @@ pub fn is_elevated() -> bool {
 fn package_for(tool: &str) -> &'static str {
     match tool {
         "mkfs.vfat" => "dosfstools",
+        "mkfs.ntfs" | "mkntfs" | "ntfs-3g" => "ntfs-3g (called ntfsprogs on Fedora and Arch)",
         "btrfs" => "btrfs-progs",
         "udevadm" => "systemd (udev)",
         _ => "util-linux",
@@ -62,6 +63,16 @@ fn tool(name: &str) -> Result<PathBuf> {
         Error::Unsupported(format!(
             "the command \"{name}\" is not installed. Install the package {} and try again",
             package_for(name)
+        ))
+    })
+}
+
+/// The tool that creates NTFS, under either of its names.
+fn ntfs_formatter() -> Result<&'static str> {
+    ["mkfs.ntfs", "mkntfs"].into_iter().find(|n| find_tool(n).is_some()).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "the command \"mkfs.ntfs\" is not installed. Install the package {} (it creates the NTFS partition that an image with a file of 4 GiB or more needs) and try again",
+            package_for("mkfs.ntfs")
         ))
     })
 }
@@ -158,8 +169,11 @@ impl LinuxDiskManager {
     }
 
     /// Tools the chosen way of getting space needs, checked before anything changes.
-    fn require_for(source: &Source) -> Result<()> {
+    fn require_for(source: &Source, needs_ntfs: bool) -> Result<()> {
         require(&["sfdisk", "partx", "wipefs", "mkfs.vfat", "mount", "umount"])?;
+        if needs_ntfs {
+            ntfs_formatter()?;
+        }
         if matches!(source, Source::ShrinkRoot) {
             require(&["btrfs", "resizepart"])?;
         }
@@ -180,6 +194,50 @@ fn fs_type(node: &str) -> String {
     lsblk_field(node, "FSTYPE")
 }
 
+/// An NTFS file system with a NoFlash data label.
+fn is_data_volume(node: &str) -> bool {
+    fs_type(node) == "ntfs" && fs_label(node).starts_with(noflash_core::disk::DATA_LABEL_PREFIX)
+}
+
+/// The FAT32 partition NoFlash made for a slot labelled `label`: NoFlash's GPT name and a FAT file system.
+fn fat_partition(p: &Probe, label: &str) -> Result<Part> {
+    let mut found = p.layout.parts.iter().filter(|x| layout::is_fat_name(x.name.as_deref()) && fs_type(&x.node) == "vfat" && fs_label(&x.node) == label);
+    match (found.next(), found.next()) {
+        (Some(part), None) => Ok(part.clone()),
+        (None, _) => Err(Error::Disk(format!("the NoFlash partition {label} was not found"))),
+        _ => Err(Error::Disk(format!("more than one NoFlash partition is labelled {label}"))),
+    }
+}
+
+/// What a dry run says it would do for one partition.
+fn dry_run_steps(
+    p: &Probe,
+    plan: &InstallPlan,
+    size: u64,
+    fs: &str,
+    label: &str,
+    progress: &dyn ProgressSink,
+    cancel: &CancelToken,
+) -> Result<()> {
+    let (fat, data) = layout::plan_sizes(&plan.slots);
+    let (source, _) = layout::decide(p, &fat, &data)?;
+    match source {
+        Source::ShrinkRoot => {
+            step(progress, Stage::ShrinkingVolume, format!("Dry run: would shrink the root btrfs and its partition by {} MiB", size / MIB))
+        }
+        Source::Unallocated(_) => step(
+            progress,
+            Stage::ShrinkingVolume,
+            format!("Dry run: would use {} MiB of unallocated space (nothing is shrunk)", size / MIB),
+        ),
+    }
+    cancel.check()?;
+    step(progress, Stage::CreatingPartition, format!("Dry run: would create a {} MiB partition", size / MIB));
+    cancel.check()?;
+    step(progress, Stage::Formatting, format!("Dry run: would format it as {fs} \"{label}\""));
+    Ok(())
+}
+
 // ---------------------------------------------------------------- the trait
 
 impl DiskManager for LinuxDiskManager {
@@ -191,9 +249,9 @@ impl DiskManager for LinuxDiskManager {
     fn plan(&self, isos: &[IsoImage], mode: ExecutionMode) -> Result<InstallPlan> {
         let p = self.probe()?;
         let plan = layout::build_plan(&p, isos, mode)?;
-        let sizes: Vec<u64> = plan.slots.iter().map(|s| s.partition_bytes).collect();
-        let (source, _) = layout::decide(&p, &sizes)?;
-        Self::require_for(&source)?;
+        let (fat, data) = layout::plan_sizes(&plan.slots);
+        let (source, _) = layout::decide(&p, &fat, &data)?;
+        Self::require_for(&source, !data.is_empty())?;
         Ok(plan)
     }
 
@@ -209,22 +267,7 @@ impl DiskManager for LinuxDiskManager {
         let size = this.partition_bytes;
 
         if plan.mode == ExecutionMode::DryRun {
-            let all: Vec<u64> = plan.slots.iter().map(|s| s.partition_bytes).collect();
-            let (source, _) = layout::decide(&p, &all)?;
-            match source {
-                Source::ShrinkRoot => {
-                    step(progress, Stage::ShrinkingVolume, format!("Dry run: would shrink the root btrfs and its partition by {} MiB", size / MIB))
-                }
-                Source::Unallocated(_) => step(
-                    progress,
-                    Stage::ShrinkingVolume,
-                    format!("Dry run: would use {} MiB of unallocated space (nothing is shrunk)", size / MIB),
-                ),
-            }
-            cancel.check()?;
-            step(progress, Stage::CreatingPartition, format!("Dry run: would create a {} MiB partition", size / MIB));
-            cancel.check()?;
-            step(progress, Stage::Formatting, format!("Dry run: would format it as FAT32 \"{}\"", this.label));
+            dry_run_steps(&p, plan, size, "FAT32", &this.label, progress, cancel)?;
             return layout::dry_run_partition(&p, plan, slot);
         }
 
@@ -232,10 +275,75 @@ impl DiskManager for LinuxDiskManager {
             return Err(Error::NotElevated);
         }
         // Earlier slots already took their space; what is left must hold this and the later slots.
-        let remaining: Vec<u64> = plan.slots[slot..].iter().map(|s| s.partition_bytes).collect();
-        let (source, _) = layout::decide(&p, &remaining)?;
-        Self::require_for(&source)?;
-        real::prepare(&p, &source, &this.label, size, progress, cancel)
+        let (fat, data) = layout::plan_sizes(&plan.slots[slot..]);
+        let (source, _) = layout::decide(&p, &fat, &data)?;
+        Self::require_for(&source, plan.slots[slot..].iter().any(|s| s.data.is_some()))?;
+        // With a data partition of its own, the FAT32 partition leaves room for it right below.
+        let gap = this.data.as_ref().map_or(0, |d| d.bytes);
+        let start = match &source {
+            Source::Unallocated(r) => r.start + gap,
+            Source::ShrinkRoot => 0,
+        };
+        let spec = real::Spec { label: &this.label, size, ntfs: false, start };
+        real::prepare(&p, &source, &spec, progress, cancel)
+    }
+
+    fn prepare_data(
+        &self,
+        plan: &InstallPlan,
+        slot: usize,
+        progress: &dyn ProgressSink,
+        cancel: &CancelToken,
+    ) -> Result<PreparedPartition> {
+        let this = plan.slots.get(slot).ok_or_else(|| Error::Disk("no such image slot".into()))?;
+        let data = this.data.as_ref().ok_or_else(|| Error::Disk("this image has no data partition".into()))?;
+        let p = self.probe()?;
+
+        if plan.mode == ExecutionMode::DryRun {
+            dry_run_steps(&p, plan, data.bytes, "NTFS", &data.label, progress, cancel)?;
+            return layout::dry_run_data_partition(&p, plan, slot);
+        }
+
+        if !is_elevated() {
+            return Err(Error::NotElevated);
+        }
+        // The FAT32 partition of this slot is already there; the data partition goes right below it
+        // and comes from the same place (its GPT name says where that was).
+        let fat = fat_partition(&p, &this.label)?;
+        let source = if fat.name.as_deref() == Some(layout::NAME_ROOT) {
+            // What is still to be shrunk: this data partition and everything of the later slots.
+            if p.root_part().map(Part::end) != Some(fat.start) {
+                return Err(Error::Disk("the root partition does not end where the new FAT32 partition begins".into()));
+            }
+            let (later_fat, mut later_data) = layout::plan_sizes(&plan.slots[slot + 1..]);
+            later_data.insert(0, data.bytes);
+            layout::decide(&p, &later_fat, &later_data)?;
+            Source::ShrinkRoot
+        } else {
+            if !layout::range_is_free(&p.layout, fat.start.saturating_sub(data.bytes), fat.start) || fat.start < data.bytes {
+                return Err(Error::Disk("the space right below the new FAT32 partition is not free any more".into()));
+            }
+            Source::Unallocated(layout::Region { start: fat.start - data.bytes, end: fat.start })
+        };
+        Self::require_for(&source, true)?;
+        let start = match &source {
+            Source::Unallocated(r) => r.start,
+            Source::ShrinkRoot => 0,
+        };
+        let spec = real::Spec { label: &data.label, size: data.bytes, ntfs: true, start };
+        real::prepare(&p, &source, &spec, progress, cancel)
+    }
+
+    /// The NTFS partition that ends where `fat` begins and is NoFlash's: data GPT name, NTFS
+    /// file system and a "NOFLASH-DATA" label.
+    fn find_data_partition(&self, fat: &PreparedPartition) -> Result<Option<PreparedPartition>> {
+        let p = self.probe()?;
+        let found = layout::data_candidates(&p.layout, fat.offset_bytes)
+            .into_iter()
+            .filter(|part| is_data_volume(&part.node))
+            .max_by_key(|part| part.end())
+            .map(|part| layout::prepared_from_part(&p.layout, part, &fs_label(&part.node)));
+        Ok(found)
     }
 
     fn find_partition(&self, guid: &str) -> Result<Option<PreparedPartition>> {
@@ -245,23 +353,32 @@ impl DiskManager for LinuxDiskManager {
             return Ok(None);
         };
         // Only a partition that looks like NoFlash's: our GPT name and a FAT file system.
-        if !layout::is_noflash_name(part.name.as_deref()) || fs_type(&part.node) != "vfat" {
+        if !layout::is_fat_name(part.name.as_deref()) || fs_type(&part.node) != "vfat" {
             return Ok(None);
         }
         Ok(Some(layout::prepared_from_part(&p.layout, part, &fs_label(&part.node))))
     }
 
-    /// Partitions named `NoFlash` or `NoFlash+root` that hold a FAT file system and that no
-    /// boot entry in `known` accounts for.
+    /// Partitions named `NoFlash` or `NoFlash+root` that hold a FAT file system, and data partitions
+    /// (`NoFlash-data`, `NoFlash-data+root`, NTFS, a "NOFLASH-DATA" label), that no boot entry in
+    /// `known` accounts for. A data partition ending where a known partition begins is accounted for.
     fn find_orphans(&self, known: &[PreparedPartition]) -> Result<Vec<PreparedPartition>> {
         let p = self.probe()?;
         let mut out = Vec::new();
         for part in &p.layout.parts {
-            let mine = layout::is_noflash_name(part.name.as_deref());
             let claimed = known.iter().any(|k| {
                 k.partition_guid.as_deref().zip(part.uuid.as_deref()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
             });
-            if mine && !claimed && fs_type(&part.node) == "vfat" {
+            if claimed {
+                continue;
+            }
+            let name = part.name.as_deref();
+            if layout::is_fat_name(name) && fs_type(&part.node) == "vfat" {
+                out.push(layout::prepared_from_part(&p.layout, part, &fs_label(&part.node)));
+            } else if layout::is_data_name(name)
+                && !known.iter().any(|k| layout::ends_at(part.end(), k.offset_bytes))
+                && is_data_volume(&part.node)
+            {
                 out.push(layout::prepared_from_part(&p.layout, part, &fs_label(&part.node)));
             }
         }
@@ -360,22 +477,52 @@ mod real {
         let _ = run("btrfs", &["filesystem", "resize", "max", "/"]);
     }
 
+    /// One partition to create.
+    pub struct Spec<'a> {
+        pub label: &'a str,
+        pub size: u64,
+        /// NTFS data partition instead of FAT32.
+        pub ntfs: bool,
+        /// Where it starts when the space is unallocated (a root shrink works it out itself).
+        pub start: u64,
+    }
+
+    /// Mounts NTFS: the kernel driver first, then ntfs-3g if the kernel has none.
+    fn mount_ntfs(node: &str, dir: &str) -> Result<()> {
+        let first = match run("mount", &["-t", "ntfs3", "-o", "noatime", node, dir]) {
+            Ok(_) => return Ok(()),
+            Err(e) => e,
+        };
+        if run("mount", &["-t", "ntfs-3g", "-o", "noatime", node, dir]).is_ok() {
+            return Ok(());
+        }
+        if tool("ntfs-3g").is_ok() && run("ntfs-3g", &["-o", "noatime", node, dir]).is_ok() {
+            return Ok(());
+        }
+        Err(Error::Disk(format!(
+            "the NTFS partition could not be mounted: {first}. Install the package {} or use a kernel with the ntfs3 driver",
+            package_for("ntfs-3g")
+        )))
+    }
+
     pub fn prepare(
         p: &Probe,
         source: &Source,
-        label: &str,
-        size: u64,
+        spec: &Spec<'_>,
         progress: &dyn ProgressSink,
         cancel: &CancelToken,
     ) -> Result<PreparedPartition> {
+        let (label, size) = (spec.label, spec.size);
+        let name = if spec.ntfs { source.data_partition_name() } else { source.partition_name() };
+        let fs_name = if spec.ntfs { "NTFS" } else { "FAT32" };
         let disk = p.layout.device.as_str();
         let ss = p.layout.sector_size;
         let root = p.root_part().cloned();
 
         let (start, shrunk_root) = match source {
-            Source::Unallocated(region) => {
+            Source::Unallocated(_) => {
                 step(progress, Stage::ShrinkingVolume, format!("Using {} MiB of unallocated space; nothing is shrunk", size / MIB));
-                (region.start, None)
+                (spec.start, None)
             }
             Source::ShrinkRoot => {
                 let root = root.ok_or_else(|| Error::Disk("the root partition was not found".into()))?;
@@ -408,7 +555,7 @@ mod real {
         let result = (|| -> Result<PreparedPartition> {
             cancel.check()?;
             step(progress, Stage::CreatingPartition, "Creating the NoFlash partition".into());
-            let script = layout::new_partition_script(start, size, ss, source.partition_name())?;
+            let script = layout::new_partition_script(start, size, ss, name)?;
             sfdisk(&["--append"], disk, &script)?;
             let table = read_table(disk, ss)?;
             let part = table
@@ -426,16 +573,24 @@ mod real {
             wait_for_node(&part.node)?;
             cancel.check()?;
 
-            step(progress, Stage::Formatting, format!("Formatting {} as FAT32 \"{label}\"", part.node));
+            step(progress, Stage::Formatting, format!("Formatting {} as {fs_name} \"{label}\"", part.node));
             run("wipefs", &["--all", &part.node])?;
-            run("mkfs.vfat", &["-F", "32", "-n", label, &part.node])?;
+            if spec.ntfs {
+                run(ntfs_formatter()?, &["--fast", "--quiet", "-L", label, &part.node])?;
+            } else {
+                run("mkfs.vfat", &["-F", "32", "-n", label, &part.node])?;
+            }
             settle();
 
             // A desktop may have mounted the new volume by itself; use our own place instead.
             unmount_all(&part.node)?;
             let mount = layout::mount_point(label);
             std::fs::create_dir_all(&mount)?;
-            run("mount", &["-t", "vfat", "-o", "noatime", &part.node, &mount.to_string_lossy()])?;
+            if spec.ntfs {
+                mount_ntfs(&part.node, &mount.to_string_lossy())?;
+            } else {
+                run("mount", &["-t", "vfat", "-o", "noatime", &part.node, &mount.to_string_lossy()])?;
+            }
 
             Ok(PreparedPartition {
                 disk_number: layout::disk_index(disk),
@@ -480,7 +635,14 @@ mod real {
             .cloned()
             .ok_or_else(|| Error::Disk("the NoFlash partition was not found on the disk that holds the root filesystem".into()))?;
         let label = run("blkid", &["-p", "-s", "LABEL", "-o", "value", &part.node]).unwrap_or_default();
-        let same = part.size == ours.size_bytes && layout::is_noflash_name(part.name.as_deref()) && label.trim() == ours.label;
+        // A FAT32 partition has a FAT name and file system, a data partition a data name and NTFS.
+        let kind = run("blkid", &["-p", "-s", "TYPE", "-o", "value", &part.node]).unwrap_or_default();
+        let fs_matches = match kind.trim() {
+            "vfat" => layout::is_fat_name(part.name.as_deref()),
+            "ntfs" => layout::is_data_name(part.name.as_deref()) && ours.label.starts_with(noflash_core::disk::DATA_LABEL_PREFIX),
+            _ => false,
+        };
+        let same = part.size == ours.size_bytes && fs_matches && label.trim() == ours.label;
         if !same {
             return Err(Error::Disk("the partition does not match the NoFlash partition; not touching it".into()));
         }
@@ -526,6 +688,7 @@ mod tests {
         assert_eq!(package_for("mkfs.vfat"), "dosfstools");
         assert_eq!(package_for("btrfs"), "btrfs-progs");
         assert_eq!(package_for("sfdisk"), "util-linux");
+        assert!(package_for("mkfs.ntfs").contains("ntfs-3g") && package_for("mkfs.ntfs").contains("ntfsprogs"));
     }
 
     #[test]

@@ -59,7 +59,7 @@ The steps are the same. What differs:
 - **Where the room comes from.** First, unallocated space on the disk that holds `/`: nothing is shrunk. If there is not enough, and `/` is **btrfs** directly on a GPT partition (Fedora, openSUSE and others by default), NoFlash shrinks btrfs while it runs and puts the partition right after it. An **ext4 or XFS** root, or a root on LUKS encryption or LVM, cannot be shrunk while Linux runs from it. Then NoFlash says how much unallocated space it needs; make that room first (for example with GParted from a live session) or pick a smaller image.
 - **Root rights** instead of administrator rights. Press "Restart with root rights" (it uses `pkexec`), or start NoFlash with `sudo noflash --real`.
 - **No BitLocker step.**
-- **Tools.** NoFlash uses util-linux (`sfdisk`, `partx`, `resizepart`, `lsblk`, `findmnt`), `mkfs.vfat` from dosfstools and, for btrfs, `btrfs` from btrfs-progs. The check tells you which package is missing.
+- **Tools.** NoFlash uses util-linux (`sfdisk`, `partx`, `resizepart`, `lsblk`, `findmnt`), `mkfs.vfat` from dosfstools and, for btrfs, `btrfs` from btrfs-progs. Images with a file of 4 GiB or more (Kubuntu, Nobara) also need `mkfs.ntfs` from ntfs-3g (ntfsprogs on Fedora and Arch) for their second, NTFS partition. The check tells you which package is missing.
 - **Clean up.** NoFlash removes its boot entry and partition. If it shrank btrfs for that partition (the partition is named "NoFlash+root" in the partition table), it grows `/` back by itself. Space that was unallocated before stays unallocated.
 - **Firmware settings from Linux:** `systemctl reboot --firmware-setup`.
 - The boot menu backup is kept in `/var/lib/noflash/boot-menu-backup.txt`.

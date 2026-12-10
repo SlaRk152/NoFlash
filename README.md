@@ -57,7 +57,7 @@ sudo dnf install gcc pkgconf openssl-devel libxkbcommon-devel wayland-devel libX
 (Debian/Ubuntu: `build-essential pkg-config libssl-dev libxkbcommon-dev libwayland-dev libx11-dev`.)
 
 At run time NoFlash uses `sfdisk`, `partx`, `resizepart`, `wipefs`, `lsblk`, `findmnt`
-(util-linux), `mkfs.vfat` (dosfstools) and, for a btrfs root, `btrfs` (btrfs-progs).
+(util-linux), `mkfs.vfat` (dosfstools) and, for a btrfs root, `btrfs` (btrfs-progs). Images with a file of 4 GiB or more (Kubuntu, Nobara) also need `mkfs.ntfs` (ntfs-3g, called ntfsprogs on Fedora and Arch), and the kernel's `ntfs3` driver or `ntfs-3g` to write to the new NTFS partition.
 The GUI also needs the usual X11/Wayland libraries (libxkbcommon-x11, libXcursor,
 libXi, libXrandr, Mesa). Disk and firmware changes need root: the app restarts itself
 through `pkexec`, or run `sudo noflash --real`. A desktop entry is in
