@@ -16,7 +16,8 @@ boot it **once**. After the installer, the computer boots your current system
 
 1. Open [Releases](../../releases) and download the latest build:
    - Windows 10/11: `noflash-windows-x64.zip`, unpack it and run `noflash.exe`.
-   - Linux: `noflash-linux-x64.tar.gz`, unpack it and run `./noflash`.
+   - Linux: `noflash-linux-x64.tar.gz`, unpack it and run `./noflash`. This build needs
+     glibc 2.44 or newer (for example Fedora 45); on older systems build from source (below).
    Check the file against `SHA256SUMS.txt` if you want to be sure it is intact.
 2. There is no installer: it is one program file. To remove NoFlash, delete it
    (use **Clean up** first, see below).
