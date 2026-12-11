@@ -8,9 +8,50 @@ small FAT32 partition, unpacks the image there and tells the UEFI firmware to
 boot it **once**. After the installer, the computer boots your current system
 (Windows or Linux) as usual.
 
-> **Status:** experimental. The app starts in dry-run (practice) mode; real disk
-> and firmware changes need `--real` and have only been tested in virtual machines
-> and on one laptop. Back up your data first.
+> **Status: experimental.** NoFlash changes partitions and firmware boot settings.
+> It has been tested in virtual machines (Windows 11 and Fedora) with 20 distributions.
+> **Back up your data before using it.** No warranty (see [LICENSE](LICENSE)).
+
+## Download and run
+
+1. Open [Releases](../../releases) and download the latest build:
+   - Windows 10/11: `noflash-windows-x64.zip`, unpack it and run `noflash.exe`.
+   - Linux: `noflash-linux-x64.tar.gz`, unpack it and run `./noflash`.
+   Check the file against `SHA256SUMS.txt` if you want to be sure it is intact.
+2. There is no installer: it is one program file. To remove NoFlash, delete it
+   (use **Clean up** first, see below).
+3. **Windows SmartScreen** may say "Windows protected your PC" because the build is
+   not code-signed. Click **More info**, then **Run anyway**.
+4. The app starts in **practice mode**: it shows every step but changes nothing.
+   When the plan looks right, press **Switch to real mode**. Windows asks for
+   administrator rights (on Linux, `pkexec` asks for your password).
+5. Pick a distribution (or your own ISO), check the plan, press **Install**, then restart.
+   The computer starts the Linux installer once; the next restart goes back to your system.
+
+## Before you start
+
+- **UEFI and GPT only.** Old BIOS/MBR computers are not supported.
+- **Secure Boot.** Ubuntu, Kubuntu, Mint, Fedora, Debian, openSUSE, Zorin, elementary
+  and Bazzite boot with it on. Arch, Manjaro, Garuda, CachyOS, EndeavourOS, Omarchy,
+  NixOS, Pop!_OS and Nobara need it **off** in the firmware settings. The Guides page in
+  the app shows your Secure Boot state.
+- **BitLocker** (Windows): NoFlash suspends it for one restart, so Windows does not ask
+  for the recovery key. Keep your recovery key at hand anyway.
+- **Free space:** NoFlash shrinks C: by about the size of the image (1 to 9 GB).
+- **Large images** (Kubuntu, Nobara) hold a file bigger than FAT32 allows, so NoFlash
+  adds a second, NTFS partition for that file.
+- **Kali Linux on Windows:** Windows Security blocks some of Kali's security tools while
+  they are copied. If that happens, turn off Real-time protection for a few minutes
+  (Windows Security > Virus & threat protection > Manage settings), install again, then
+  turn it back on.
+- Windows ISO images can be used as input, but NoFlash never downloads Windows.
+
+## Undo: Clean up
+
+After you have installed Linux (or changed your mind), open NoFlash and press
+**Clean up** in the top right. It removes the NoFlash boot entries and partitions and gives
+the space back to C: (on Linux: to the disk). The command-line equivalent is
+`noflash-cli status` and `noflash-cli remove --real all`.
 
 ## Platforms
 
@@ -72,4 +113,4 @@ through `pkexec`, or run `sudo noflash --real`. A desktop entry is in
 
 ## License
 
-Not chosen yet. See [LICENSE](LICENSE).
+GNU General Public License v3.0 or later. See [LICENSE](LICENSE).
