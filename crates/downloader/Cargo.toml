@@ -20,6 +20,7 @@ pgp = { version = "0.22", default-features = false }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }
 
-# Other systems: ureq with the platform TLS library.
+# Other systems: ureq with rustls (pure Rust, Mozilla root certificates built in), so the
+# Linux build does not depend on the OpenSSL version of the distribution.
 [target.'cfg(not(windows))'.dependencies]
-ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }

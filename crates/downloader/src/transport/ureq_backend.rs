@@ -15,8 +15,8 @@ impl Transport {
     pub(crate) fn new(read_timeout: Duration) -> Result<Self> {
         let agent = ureq::Agent::config_builder()
             .https_only(true)
-            // ureq defaults to rustls; this build enables only native-tls (OpenSSL).
-            .tls_config(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build())
+            // rustls with built-in Mozilla roots: no dependency on the system OpenSSL.
+            .tls_config(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::Rustls).build())
             .http_status_as_error(false)
             .max_redirects(8)
             .user_agent(concat!("NoFlash/", env!("CARGO_PKG_VERSION")))
