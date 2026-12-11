@@ -8,16 +8,17 @@ small FAT32 partition, unpacks the image there and tells the UEFI firmware to
 boot it **once**. After the installer, the computer boots your current system
 (Windows or Linux) as usual.
 
-> **Status: experimental.** NoFlash changes partitions and firmware boot settings.
-> It has been tested in virtual machines (Windows 11 and Fedora) with 20 distributions.
+> NoFlash changes partitions and firmware boot settings. It has been tested in virtual
+> machines (Windows 11 and Fedora) with 20 distributions, and on real hardware.
 > **Back up your data before using it.** No warranty (see [LICENSE](LICENSE)).
 
 ## Download and run
 
 1. Open [Releases](../../releases) and download the latest build:
    - Windows 10/11: `noflash-windows-x64.zip`, unpack it and run `noflash.exe`.
-   - Linux: `noflash-linux-x64.tar.gz`, unpack it and run `./noflash`. This build needs
-     glibc 2.44 or newer (for example Fedora 45); on older systems build from source (below).
+   - Linux: `noflash-linux-x64.tar.gz`, unpack it and run `./noflash`. It runs on
+     any 64-bit distribution with glibc 2.28 or newer (Debian 10, Ubuntu 20.04, Mint 20,
+     Fedora, Arch, openSUSE and later).
    Check the file against `SHA256SUMS.txt` if you want to be sure it is intact.
 2. There is no installer: it is one program file. To remove NoFlash, delete it
    (use **Clean up** first, see below).
