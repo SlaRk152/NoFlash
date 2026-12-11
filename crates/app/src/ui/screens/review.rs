@@ -180,6 +180,14 @@ fn plan_view<'a>(app: &'a App, plan: &'a InstallPlan, back: Element<'a, Message>
         ));
     }
 
+    if cfg!(windows) && app.has_kali() {
+        page = page.push(widgets::notice::<Message>(
+            "Kali Linux and Windows Security",
+            "Windows Security (Defender) treats some of Kali's security tools as malware and blocks them while NoFlash copies the image, so the install stops with an error. Before you start, turn off Real-time protection in Windows Security > Virus & threat protection > Manage settings. Turn it back on after the install. Windows also turns it back on by itself after a while.",
+            theme::warn(),
+        ));
+    }
+
     if dry {
         page = page.push(widgets::notice::<Message>(
             "Dry run",

@@ -666,6 +666,15 @@ impl App {
     /// Reads the image in the path box. With `then_continue` the checks follow;
     /// otherwise the image only joins the list.
     /// Downloaded images in the list whose distribution may need Secure Boot off.
+    /// Any chosen image is Kali Linux (by its volume label or file name).
+    pub(crate) fn has_kali(&self) -> bool {
+        self.images.iter().any(|iso| {
+            let label = iso.volume_label.as_deref().unwrap_or("").to_ascii_lowercase();
+            let file = iso.path.file_name().and_then(|f| f.to_str()).unwrap_or("").to_ascii_lowercase();
+            label.contains("kali") || file.contains("kali")
+        })
+    }
+
     pub(crate) fn secure_boot_risks(&self) -> Vec<&str> {
         self.images
             .iter()
